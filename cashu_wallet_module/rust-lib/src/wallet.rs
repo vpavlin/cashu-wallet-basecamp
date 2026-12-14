@@ -633,7 +633,14 @@ impl Wallet {
         }
         let mut req = MintRequest { quote: quote.clone(), outputs: Self::blinded(&op.outputs)?, signature: None };
         req.sign(&lock_key).map_err(|e| e.to_string())?;
-        match c.mint(method, &req) {
+        let mut minted = c.mint(method, &req);
+        // Mints that predate the domain-separated NUT-20 message (nutshell 0.20, older CDK) refuse
+        // that signature: sign the legacy message once. Nothing was minted by the refusal.
+        if minted.as_ref().is_err_and(|e| e.to_ascii_lowercase().contains("signature")) {
+            req.sign_legacy(lock_key.clone()).map_err(|e| e.to_string())?;
+            minted = c.mint(method, &req);
+        }
+        match minted {
             Ok(sigs) => {
                 let coins = self.unblind(&op.mint, &op.outputs, sigs)?;
                 let mut v = self.finish(op, coins)?;
