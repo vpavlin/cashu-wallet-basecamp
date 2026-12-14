@@ -219,3 +219,37 @@ fn tokens_from_unknown_mints_need_the_user() {
     assert_eq!(w2.run(&op).unwrap()["amount"], 50);
     let _ = cashu::nuts::Token::from_str(&t).unwrap();
 }
+
+/// PA-4: a token partly redeemed elsewhere. The wallet keeps what is left instead of retrying a
+/// swap the mint refuses forever.
+#[test]
+fn a_partly_spent_token_keeps_what_is_left() {
+    let Some((mint, operator)) = env() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let w = open(dir.path(), Flaky::new());
+    let mint = w.add_mint(&mint, Route::Direct).unwrap()["mint"].as_str().unwrap().to_string();
+    claim(&w, &mint, &operator);
+    // 7 = 4 + 2 + 1: three coins in one token.
+    let tok = w.send(&mint, "credit", 7).unwrap()["token"].as_str().unwrap().to_string();
+    let t = cashu::nuts::Token::from_str(&tok).unwrap();
+    let keysets = w.read(|s| s.mints[&mint].keysets.clone());
+    let proofs = t.proofs(&keysets).unwrap();
+    assert!(proofs.len() >= 2, "{proofs:?}");
+    // Somebody redeems one of its coins first.
+    let first = cashu::nuts::Token::new(t.mint_url().unwrap(), vec![proofs[0].clone()], None, t.unit().unwrap());
+    let thief_dir = tempfile::tempdir().unwrap();
+    let thief = open(thief_dir.path(), Flaky::new());
+    thief.add_mint(&mint, Route::Direct).unwrap();
+    let op = thief.receive(&first.to_string(), USER, false, "receive", None, None).unwrap();
+    let stolen = u64::from(proofs[0].amount);
+    thief.run(&op).unwrap();
+    // Receiving the whole token: the rest comes in, the stolen part is written down as lost.
+    let before = balance(&w, &mint);
+    let op = w.receive(&tok, USER, false, "receive", None, None).unwrap();
+    let r = w.run(&op).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    assert_eq!(balance(&w, &mint), before + 7 - stolen, "{r}");
+    assert!(w.interrupted().is_empty(), "no operation left stuck");
+    let lost = w.read(|s| s.history.iter().find(|h| h.kind == "lost").map(|h| h.amount));
+    assert_eq!(lost, Some(stolen));
+}

@@ -349,7 +349,13 @@ impl Wallet {
         let c = MintClient::new(self.http(route), &url, &random_id());
         let info = c.info().ok();
         let keysets = c.keysets()?;
-        let name = info.as_ref().and_then(|i| i["name"].as_str()).map(|n| n.chars().take(80).collect::<String>());
+        // Shown to the user: plain printable text only (no markup, no control or bidi characters).
+        let name = info
+            .as_ref()
+            .and_then(|i| i["name"].as_str())
+            .map(|n| n.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '&' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(80).collect::<String>())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty());
         self.change(|s| {
             let e = s.mints.entry(url.clone()).or_insert_with(|| MintEntry {
                 url: url.clone(),
@@ -540,6 +546,18 @@ impl Wallet {
         })
     }
 
+    /// Writes down coins that were spent elsewhere before this wallet could swap them.
+    fn note_loss(&self, op: &Op, lost: u64) {
+        if lost == 0 {
+            return;
+        }
+        eprintln!("[cashu] {lost} {} of an operation were already spent", op.unit);
+        let _ = self.change(|s| {
+            Self::history(s, "lost", &op.mint, &op.unit, lost, &op.app);
+            Ok(())
+        });
+    }
+
     fn set_error(&self, id: &str, err: &str) {
         let _ = self.change(|s| {
             if let Some(o) = s.ops.iter_mut().find(|o| o.id == id) {
@@ -660,7 +678,7 @@ impl Wallet {
                 }
                 // Are the coins we sent still unspent?
                 let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
-                let states = c.check_state(ys).map_err(|_| err.clone())?;
+                let states = c.check_state(ys.clone()).map_err(|_| err.clone())?;
                 let unspent = states.states.iter().all(|s| s.state == cashu::nuts::State::Unspent);
                 let spent = states.states.iter().all(|s| s.state == cashu::nuts::State::Spent);
                 let ours = purpose == "send";
@@ -673,6 +691,41 @@ impl Wallet {
                     // coins): nothing comes back.
                     self.drop_op(&op.id, vec![], settles.clone())?;
                     return Ok(json!({ "state": "done", "amount": 0, "alreadySpent": true }));
+                }
+                // Some spent, some not, none in flight: keep what is still good instead of retrying a
+                // swap the mint will refuse forever (PA-4).
+                let pending = states.states.iter().any(|s| s.state == cashu::nuts::State::Pending);
+                if !pending && states.states.len() == ys.len() && ys.len() == inputs.len() {
+                    let is_unspent = |p: &Proof| p.y().ok().is_some_and(|y| states.states.iter().any(|s| s.y == y && s.state == cashu::nuts::State::Unspent));
+                    let good: Vec<Proof> = inputs.iter().filter(|p| is_unspent(p)).cloned().collect();
+                    let lost = sum(inputs).saturating_sub(sum(&good));
+                    if ours {
+                        // Our own coins: the unspent ones go straight back.
+                        self.drop_op(&op.id, good, None)?;
+                        self.note_loss(op, lost);
+                        return Err(format!("{err}; {lost} {} of these coins were already spent, the rest are back in the wallet", op.unit));
+                    }
+                    // Somebody else's token: swap what is left of it.
+                    let fee = fee(&e.keysets, &good);
+                    if sum(&good) <= fee {
+                        self.drop_op(&op.id, vec![], settles.clone())?;
+                        self.note_loss(op, lost);
+                        return Ok(json!({ "state": "done", "amount": 0, "alreadySpent": true }));
+                    }
+                    let keyset = self.active_keyset(&op.mint, &op.unit, &op.id)?;
+                    let amount = sum(&good) - fee;
+                    let outputs = Self::outputs(keyset, &split(amount), false)?;
+                    let next = self.change(|st| {
+                        let o = st.ops.iter_mut().find(|o| o.id == op.id).ok_or("the operation is gone")?;
+                        if let OpKind::Swap { inputs, .. } = &mut o.kind {
+                            *inputs = good.clone();
+                        }
+                        o.outputs = outputs.clone();
+                        o.amount = amount;
+                        Ok(o.clone())
+                    })?;
+                    self.note_loss(op, lost);
+                    return self.run_swap(&next);
                 }
                 Err(err)
             }
@@ -810,7 +863,13 @@ impl Wallet {
             let e = s.mints.get_mut(&mint).ok_or("the grant's mint is gone")?;
             let unit_ids: Vec<Id> = e.keysets.iter().filter(|k| k.unit.to_string() == unit).map(|k| k.id).collect();
             let mine: Vec<Proof> = e.proofs.iter().filter(|p| unit_ids.contains(&p.keyset_id)).cloned().collect();
-            let chosen = pick(&mine, amount).ok_or("not enough in the wallet")?;
+            // The limit first, so a short wallet is only ever reported within it; and the same
+            // words whatever is short, so an app learns no more about the balance than it must (PA-11).
+            let left = s.grants.iter_mut().find(|g| g.id == grant).unwrap().left(now);
+            if amount > left {
+                return Err(format!("over the limit: {left} {unit} left in this period"));
+            }
+            let chosen = pick(&mine, amount).ok_or("the wallet can't pay this now; ask the user to top up")?;
             let coins: Vec<Proof> = chosen.iter().map(|&i| mine[i].clone()).collect();
             let value = sum(&coins);
             let g = s.grants.iter_mut().find(|g| g.id == grant).unwrap();

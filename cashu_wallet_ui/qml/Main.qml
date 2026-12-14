@@ -108,7 +108,7 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
-            Text { text: "Cashu Wallet"; color: root.cText; font.pixelSize: 22; font.bold: true }
+            Text { textFormat: Text.PlainText; text: "Cashu Wallet"; color: root.cText; font.pixelSize: 22; font.bold: true }
             Item { Layout.fillWidth: true }
             Repeater {
                 model: [["wallet", "Wallet"], ["apps", "Apps"], ["mints", "Mints"], ["activity", "Activity"]]
@@ -144,14 +144,14 @@ Item {
                     ColumnLayout {
                         width: parent.width; spacing: 8
                         H { text: "Balance" }
-                        Text { visible: root.accounts().length === 0; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true
+                        Text { textFormat: Text.PlainText; visible: root.accounts().length === 0; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true
                                text: "No coins yet. Add a mint under Mints, then receive a token or top up." }
                         Repeater {
                             model: root.accounts()
                             delegate: RowLayout {
                                 Layout.fillWidth: true
-                                Text { text: root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; font.pixelSize: 20; font.bold: true }
-                                Text { text: "at " + modelData.name; color: root.cSec; Layout.fillWidth: true; elide: Text.ElideRight }
+                                Text { textFormat: Text.PlainText; text: root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; font.pixelSize: 20; font.bold: true }
+                                Text { textFormat: Text.PlainText; text: "at " + modelData.name; color: root.cSec; Layout.fillWidth: true; elide: Text.ElideRight }
                             }
                         }
                     }
@@ -161,7 +161,7 @@ Item {
                     ColumnLayout {
                         width: parent.width; spacing: 8
                         H { text: "Receive" }
-                        Text { text: "Paste a Cashu token. The wallet swaps it at the mint for fresh coins, so whoever sent it can't spend it again."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Paste a Cashu token. The wallet swaps it at the mint for fresh coins, so whoever sent it can't spend it again."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         LogosTextArea { id: recvBox; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextArea.WrapAnywhere; placeholderText: "cashuB…" }
                         Btn {
                             text: "Receive"; primary: true; enabled: recvBox.text.trim().length > 10
@@ -176,7 +176,7 @@ Item {
                     ColumnLayout {
                         width: parent.width; spacing: 8
                         H { text: "Send" }
-                        Text { text: "Makes a token worth exactly the amount. Whoever gets the token text gets the coins."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Makes a token worth exactly the amount. Whoever gets the token text gets the coins."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         RowLayout {
                             ComboBox { id: sendAcct; model: root.accounts().map(function (a) { return a.unit + " at " + root.shortUrl(a.mint) }); Layout.preferredWidth: 280 }
                             Field { id: sendAmt; placeholderText: "Amount"; Layout.preferredWidth: 140 }
@@ -206,7 +206,7 @@ Item {
                     ColumnLayout {
                         width: parent.width; spacing: 8
                         H { text: "Top up" }
-                        Text { text: "Mint new coins by paying the mint: bolt11 is a Lightning invoice at a sat mint."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        Text { textFormat: Text.PlainText; text: "Mint new coins by paying the mint: bolt11 is a Lightning invoice at a sat mint."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         RowLayout {
                             ComboBox { id: topMint; model: (root.st.mints || []).map(function (m) { return root.shortUrl(m.url) }); Layout.preferredWidth: 220 }
                             Field { id: topUnit; text: "sat"; Layout.preferredWidth: 80 }
@@ -227,7 +227,7 @@ Item {
                         }
                         ColumnLayout {
                             visible: root.invoice !== ""; Layout.fillWidth: true
-                            Text { text: "Pay this, then press Check:"; color: root.cSec }
+                            Text { textFormat: Text.PlainText; text: "Pay this, then press Check:"; color: root.cSec }
                             LogosTextArea { id: invBox; text: root.invoice; readOnly: true; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextArea.WrapAnywhere }
                             RowLayout {
                                 Btn { text: "Copy"; onClicked: { invBox.selectAll(); invBox.copy(); root.toast("Copied") } }
@@ -246,7 +246,7 @@ Item {
             contentWidth: availableWidth
             ColumnLayout {
                 width: parent.width; spacing: 12
-                Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
                        text: "Apps never see your balance. An app can spend only what you allow it here, from one mint, up to a limit per period. You can revoke it any time." }
                 Repeater {
                     model: root.pendingGrants()
@@ -255,7 +255,7 @@ Item {
                         ColumnLayout {
                             width: parent.width; spacing: 6
                             H { text: modelData.app + " asks to spend up to " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
-                            Text { text: "From " + root.shortUrl(modelData.mint); color: root.cSec }
+                            Text { textFormat: Text.PlainText; text: "From " + root.shortUrl(modelData.mint); color: root.cSec }
                             Text { visible: !!modelData.reason; text: "The app says: “" + modelData.reason + "”"; color: root.cText; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
                             RowLayout {
                                 Btn { text: "Allow"; primary: true; onClicked: root.call("decide_grant", [modelData.id, "approve"], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
@@ -264,7 +264,7 @@ Item {
                         }
                     }
                 }
-                Text { visible: (root.st.grants || []).length === 0; text: "No app has asked yet."; color: root.cTert }
+                Text { textFormat: Text.PlainText; visible: (root.st.grants || []).length === 0; text: "No app has asked yet."; color: root.cTert }
                 Repeater {
                     model: root.otherGrants()
                     delegate: Card {
@@ -273,8 +273,8 @@ Item {
                             width: parent.width
                             ColumnLayout {
                                 Layout.fillWidth: true; spacing: 2
-                                Text { text: modelData.app; color: root.cText; font.bold: true }
-                                Text { color: root.cSec; Layout.fillWidth: true; wrapMode: Text.Wrap
+                                Text { textFormat: Text.PlainText; text: modelData.app; color: root.cText; font.bold: true }
+                                Text { textFormat: Text.PlainText; color: root.cSec; Layout.fillWidth: true; wrapMode: Text.Wrap
                                        text: modelData.state === "active"
                                              ? root.fmt(modelData.spent) + " of " + root.fmt(modelData.limit) + " " + modelData.unit + " spent " + (modelData.period === "total" ? "in total" : "this " + modelData.period) + " · " + root.shortUrl(modelData.mint)
                                              : (modelData.state === "denied" ? "Denied" : "Revoked") + " · " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
@@ -297,7 +297,7 @@ Item {
                     ColumnLayout {
                         width: parent.width; spacing: 8
                         H { text: "Add a mint" }
-                        Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                        Text { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
                                text: "A mint holds the value behind your coins: only add mints you trust. The wallet reaches mints through Tor, so they don't see your IP address (https, or an .onion address). A direct connection is only for a mint on this computer or your local network." }
                         RowLayout {
                             Field { id: mintUrl; placeholderText: "https://mint.example  or  http://….onion"; Layout.fillWidth: true }
@@ -309,7 +309,7 @@ Item {
                                 })
                             }
                         }
-                        Text { visible: root.busy(); text: "Working… (the first request through Tor can take a minute)"; color: root.cTert }
+                        Text { textFormat: Text.PlainText; visible: root.busy(); text: "Working… (the first request through Tor can take a minute)"; color: root.cTert }
                     }
                 }
                 Repeater {
@@ -319,15 +319,15 @@ Item {
                             width: parent.width; spacing: 4
                             RowLayout {
                                 Layout.fillWidth: true
-                                Text { text: modelData.name || root.shortUrl(modelData.url); color: root.cText; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                Text { textFormat: Text.PlainText; text: modelData.name || root.shortUrl(modelData.url); color: root.cText; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
                                 Btn { text: "Remove"; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
                             }
-                            Text { text: modelData.url; color: root.cSec; font.pixelSize: 12 }
-                            Text { text: "Units: " + (modelData.units || []).join(", ") + " · " + modelData.coins + " coins"; color: root.cSec; font.pixelSize: 12 }
+                            Text { textFormat: Text.PlainText; text: modelData.url; color: root.cSec; font.pixelSize: 12 }
+                            Text { textFormat: Text.PlainText; text: "Units: " + (modelData.units || []).join(", ") + " · " + modelData.coins + " coins"; color: root.cSec; font.pixelSize: 12 }
                             Repeater {
                                 model: modelData.pending || []
-                                delegate: Text { color: root.cTert; font.pixelSize: 12; text: "Out: " + root.fmt(modelData.amount) + " " + modelData.unit + " with " + modelData.app + ", " + root.ago(modelData.at) }
+                                delegate: Text { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: 12; text: "Out: " + root.fmt(modelData.amount) + " " + modelData.unit + " with " + modelData.app + ", " + root.ago(modelData.at) }
                             }
                         }
                     }
@@ -348,21 +348,21 @@ Item {
                         border.color: root.cWarn
                         ColumnLayout {
                             width: parent.width
-                            Text { text: "Waiting: " + modelData.kind + " " + root.fmt(modelData.amount) + " " + modelData.unit + " at " + root.shortUrl(modelData.mint); color: root.cText }
+                            Text { textFormat: Text.PlainText; text: "Waiting: " + modelData.kind + " " + root.fmt(modelData.amount) + " " + modelData.unit + " at " + root.shortUrl(modelData.mint); color: root.cText }
                             Text { visible: !!modelData.error; text: modelData.error || ""; color: root.cWarn; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
-                            Text { text: "The wallet retries this when it starts; nothing is lost while it waits."; color: root.cTert; font.pixelSize: 12 }
+                            Text { textFormat: Text.PlainText; text: "The wallet retries this when it starts; nothing is lost while it waits."; color: root.cTert; font.pixelSize: 12 }
                         }
                     }
                 }
-                Text { visible: (root.st.history || []).length === 0; text: "Nothing yet."; color: root.cTert }
+                Text { textFormat: Text.PlainText; visible: (root.st.history || []).length === 0; text: "Nothing yet."; color: root.cTert }
                 Repeater {
                     model: root.st.history || []
                     delegate: RowLayout {
                         Layout.fillWidth: true
-                        Text { text: root.ago(modelData.at); color: root.cTert; Layout.preferredWidth: 90 }
-                        Text { text: modelData.kind; color: root.cSec; Layout.preferredWidth: 80 }
-                        Text { text: ((modelData.kind === "spent" || modelData.kind === "sent") ? "−" : "+") + root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; Layout.preferredWidth: 120 }
-                        Text { text: (modelData.app !== "user" ? modelData.app + " · " : "") + root.shortUrl(modelData.mint); color: root.cTert; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { textFormat: Text.PlainText; text: root.ago(modelData.at); color: root.cTert; Layout.preferredWidth: 90 }
+                        Text { textFormat: Text.PlainText; text: modelData.kind; color: root.cSec; Layout.preferredWidth: 80 }
+                        Text { textFormat: Text.PlainText; text: ((modelData.kind === "spent" || modelData.kind === "sent" || modelData.kind === "lost") ? "−" : "+") + root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; Layout.preferredWidth: 120 }
+                        Text { textFormat: Text.PlainText; text: (modelData.app !== "user" ? modelData.app + " · " : "") + root.shortUrl(modelData.mint); color: root.cTert; Layout.fillWidth: true; elide: Text.ElideRight }
                     }
                 }
             }

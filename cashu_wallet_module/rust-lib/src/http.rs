@@ -8,6 +8,10 @@ use std::time::Duration;
 
 /// One HTTP exchange. `isolation` groups requests that may share a Tor circuit: the wallet
 /// uses one per operation, so the mint can't link two operations by their circuit.
+/// The most a mint may answer (keysets of many units included); anything larger is refused
+/// before it is held in memory.
+pub const MAX_RESPONSE: usize = 8 << 20;
+
 pub trait Http: Send + Sync {
     fn send(&self, method: &str, url: &str, body: Option<&[u8]>, isolation: &str) -> Result<(u16, Vec<u8>), String>;
 }
@@ -71,7 +75,12 @@ impl Http for Direct {
         );
         s.write_all(head.as_bytes()).and_then(|_| s.write_all(body)).map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
-        s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        // Header room on top of the body cap; one byte more means too large.
+        let cap = (MAX_RESPONSE + (64 << 10)) as u64;
+        (&mut s).take(cap + 1).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if raw.len() as u64 > cap {
+            return Err(format!("{url}: the answer is too large"));
+        }
         parse_response(&raw)
     }
 }
@@ -113,15 +122,22 @@ pub fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
             if rest.len() < size {
                 return Err("short chunk".into());
             }
+            if out.len() + size > MAX_RESPONSE {
+                return Err("the answer is too large".into());
+            }
             out.extend_from_slice(&rest[..size]);
             rest = &rest[(size + 2).min(rest.len())..];
         }
         return Ok((status, out));
     }
-    Ok((status, match len {
-        Some(n) if n <= body.len() => body[..n].to_vec(),
-        _ => body.to_vec(),
-    }))
+    let body = match len {
+        Some(n) if n <= body.len() => &body[..n],
+        _ => body,
+    };
+    if body.len() > MAX_RESPONSE {
+        return Err("the answer is too large".into());
+    }
+    Ok((status, body.to_vec()))
 }
 
 #[cfg(test)]
@@ -143,6 +159,21 @@ mod tests {
         for no in ["8.8.8.8", "100.128.0.1", "2001:db8::1", "1.1.1.1"] {
             assert!(!is_local(&no.parse().unwrap()), "{no}");
         }
+    }
+
+    #[test]
+    fn huge_answers_are_refused() {
+        let mut big = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        big.resize(big.len() + MAX_RESPONSE + 1, b'x');
+        assert!(parse_response(&big).unwrap_err().contains("too large"));
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..3 {
+            chunked.extend_from_slice(format!("{:x}\r\n", 3 << 20).as_bytes());
+            chunked.resize(chunked.len() + (3 << 20), b'x');
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        assert!(parse_response(&chunked).unwrap_err().contains("too large"));
     }
 
     #[test]

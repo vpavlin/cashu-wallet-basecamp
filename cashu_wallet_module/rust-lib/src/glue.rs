@@ -181,7 +181,9 @@ impl CashuWalletModuleImpl {
     }
 
     /// Starts `f` on its own thread as `owner`'s job.
-    fn job_start(&self, owner: &str, f: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Value {
+    /// At most 8 running jobs per caller and 32 in all (PA-7): every job is a thread and a mint
+    /// connection.
+    fn job_start(&self, owner: &str, f: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Result<Value, String> {
         let id = random_id();
         let jobs = self.jobs.clone();
         {
@@ -189,6 +191,11 @@ impl CashuWalletModuleImpl {
             // Finished jobs are kept an hour for their owner to read.
             let cutoff = now_ms().saturating_sub(3_600_000);
             j.retain(|_, x| x.state == "running" || x.at > cutoff);
+            let running = j.values().filter(|x| x.state == "running");
+            let (all, mine) = running.fold((0, 0), |(a, m), x| (a + 1, m + (x.owner == owner) as usize));
+            if mine >= 8 || all >= 32 {
+                return Err("busy: too many wallet requests at once; try again shortly".into());
+            }
             j.insert(id.clone(), Job { owner: owner.into(), state: "running", result: Value::Null, error: None, at: now_ms() });
         }
         let jid = id.clone();
@@ -209,7 +216,7 @@ impl CashuWalletModuleImpl {
             }
             emit_changed("wallet");
         });
-        json!({ "job": id })
+        Ok(json!({ "job": id }))
     }
 }
 
@@ -236,7 +243,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         };
         self.user(|w| {
             let w = w.clone();
-            Ok(self.job_start(USER, move || w.add_mint(&url, route)))
+            Ok(self.job_start(USER, move || w.add_mint(&url, route))?)
         })
     }
 
@@ -253,7 +260,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             Ok(self.job_start(&who, move || {
                 let op = w.receive(&token, &me, me == USER, "receive", None, None)?;
                 w.run(&op)
-            }))
+            })?)
         })
     }
 
@@ -261,7 +268,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         self.user(|w| {
             let a = amount(amount_)?;
             let w = w.clone();
-            Ok(self.job_start(USER, move || w.send(&mint, &unit, a)))
+            Ok(self.job_start(USER, move || w.send(&mint, &unit, a))?)
         })
     }
 
@@ -294,7 +301,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                 let w = w.clone();
                 let mint = g.mint.clone();
                 let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-                out["job"] = self.job_start(USER, move || w.add_mint(&mint, route))["job"].clone();
+                out["job"] = self.job_start(USER, move || w.add_mint(&mint, route))?["job"].clone();
             }
             Ok(out)
         })
@@ -315,7 +322,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             Ok(self.job_start(&who, move || match w.settle(&me, &token, &change)? {
                 Some(op) => w.run(&op),
                 None => Ok(json!({})),
-            }))
+            })?)
         })
     }
 
@@ -326,7 +333,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             Ok(self.job_start(&who, move || {
                 let op = w.reclaim(&me, &token)?;
                 w.run(&op)
-            }))
+            })?)
         })
     }
 
@@ -345,7 +352,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             Ok(self.job_start(&who, move || {
                 let (op, lock) = w.prepare_mint(&mint, &method, &unit, a, &me)?;
                 Ok(json!({ "operation": op, "lock": lock }))
-            }))
+            })?)
         })
     }
 
@@ -358,7 +365,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             // Ignored once the quote exists (a resumed mint).
             let _ = w.set_mint_extra(&operation, &who, extra);
             let w = w.clone();
-            Ok(self.job_start(&who, move || w.run(&operation)))
+            Ok(self.job_start(&who, move || w.run(&operation))?)
         })
     }
 
@@ -462,7 +469,11 @@ impl Http for TorIpc {
                 v if v["ok"] == true && v["state"] == "pending" => continue,
                 v if v["ok"] == true && v["state"] == "done" => {
                     let status = v["status"].as_u64().unwrap_or(0) as u16;
-                    let body = base64::engine::general_purpose::STANDARD.decode(v["body"].as_str().unwrap_or("")).map_err(|e| format!("Tor: {e}"))?;
+                    let b64 = v["body"].as_str().unwrap_or("");
+                    if b64.len() > (crate::http::MAX_RESPONSE / 3 + 1) * 4 {
+                        return Err("Tor: the mint's answer is too large".into());
+                    }
+                    let body = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| format!("Tor: {e}"))?;
                     return Ok((status, body));
                 }
                 v if v["ok"] == true => return Err(format!("Tor: {}", v["error"].as_str().unwrap_or("failed"))),
