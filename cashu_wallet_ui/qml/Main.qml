@@ -217,9 +217,10 @@ Item {
                                 onClicked: {
                                     var m = root.st.mints[topMint.currentIndex].url
                                     root.call("prepare_mint", [m, topMethod.text.trim(), topUnit.text.trim(), Math.floor(Number(topAmt.text))], function (v) {
-                                        if (!v || !v.ok) { root.toast(v && v.error ? v.error : "no answer"); return }
-                                        root.invoiceOp = v.operation
-                                        root.call("start_mint", [v.operation, ""], function (s) { root.track(s, "Top up", root.mintResult) })
+                                        root.track(v, "Top up", function (r) {
+                                            root.invoiceOp = r.operation
+                                            root.call("start_mint", [r.operation, ""], function (s) { root.track(s, "Top up", root.mintResult) })
+                                        })
                                     })
                                 }
                             }

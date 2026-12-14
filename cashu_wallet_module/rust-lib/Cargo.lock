@@ -921,6 +921,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "logos-rust-sdk"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "logos_cashu_wallet"
 version = "0.1.0"
 dependencies = [
@@ -928,6 +936,7 @@ dependencies = [
  "cashu",
  "getrandom 0.3.4",
  "hex",
+ "logos-rust-sdk",
  "serde",
  "serde_json",
  "sha2",

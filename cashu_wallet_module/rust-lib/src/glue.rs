@@ -54,10 +54,13 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     /// `{ ok }`, or `{ ok, job }` when there is change to swap.
     fn settle(&self, token: String, change: String) -> String;
     /// Takes back the coins of a token the caller spent but never used. A job.
+    ///
+    /// Nothing here reaches a mint on the calling thread: a reply from tor_module arrives on
+    /// this module's thread, so every mint call runs in a job.
     fn reclaim(&self, token: String) -> String;
     /// Prepares minting `amount` in `unit` with a payment method (bolt11, or a custom one such
-    /// as an allowance), locked to a fresh key: `{ ok, operation, lock }`. The user, or an app
-    /// with a grant at that mint.
+    /// as an allowance), locked to a fresh key. A job: `{ operation, lock }`. The user, or an
+    /// app with a grant at that mint.
     fn prepare_mint(&self, mint: String, method: String, unit: String, amount: i64) -> String;
     /// Asks the mint for the quote, with `extra` (a JSON object the method needs, merged into
     /// the quote request), and mints once paid. A job: `{ state: done, amount }` or
@@ -242,10 +245,15 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     }
 
     fn receive(&self, token: String) -> String {
+        // All of it in the job: reading the token's keysets may reach the mint, and a call to
+        // tor_module from this (the dispatching) thread would wait on itself.
         self.anyone(|w, who| {
-            let op = w.receive(&token, &who, who == USER, "receive", None, None)?;
             let w = w.clone();
-            Ok(self.job_start(&who, move || w.run(&op)))
+            let me = who.clone();
+            Ok(self.job_start(&who, move || {
+                let op = w.receive(&token, &me, me == USER, "receive", None, None)?;
+                w.run(&op)
+            }))
         })
     }
 
@@ -277,7 +285,19 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             "revoke" => GrantState::Revoked,
             _ => return err("decision: approve, deny or revoke"),
         };
-        self.user(|w| w.decide_grant(&grant, state).map(|g| json!({ "grant": g })))
+        self.user(|w| {
+            let g = w.decide_grant(&grant, state)?;
+            let mut out = json!({ "grant": g });
+            // Approving a grant at a mint the wallet doesn't use yet adds it: through Tor where it
+            // can, else directly (a mint on this computer or the local network).
+            if g.state == GrantState::Active && w.read(|s| !s.mints.contains_key(&g.mint)) {
+                let w = w.clone();
+                let mint = g.mint.clone();
+                let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
+                out["job"] = self.job_start(USER, move || w.add_mint(&mint, route))["job"].clone();
+            }
+            Ok(out)
+        })
     }
 
     fn spend(&self, grant: String, amount_: i64) -> String {
@@ -285,20 +305,28 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     }
 
     fn settle(&self, token: String, change: String) -> String {
-        self.anyone(|w, who| match w.settle(&who, &token, &change)? {
-            None => Ok(json!({})),
-            Some(op) => {
-                let w = w.clone();
-                Ok(self.job_start(&who, move || w.run(&op)))
+        self.anyone(|w, who| {
+            if change.trim().is_empty() {
+                w.settle(&who, &token, "")?;
+                return Ok(json!({}));
             }
+            let w = w.clone();
+            let me = who.clone();
+            Ok(self.job_start(&who, move || match w.settle(&me, &token, &change)? {
+                Some(op) => w.run(&op),
+                None => Ok(json!({})),
+            }))
         })
     }
 
     fn reclaim(&self, token: String) -> String {
         self.anyone(|w, who| {
-            let op = w.reclaim(&who, &token)?;
             let w = w.clone();
-            Ok(self.job_start(&who, move || w.run(&op)))
+            let me = who.clone();
+            Ok(self.job_start(&who, move || {
+                let op = w.reclaim(&me, &token)?;
+                w.run(&op)
+            }))
         })
     }
 
@@ -312,8 +340,12 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                     return Err("an app mints only at a mint it has a grant for".into());
                 }
             }
-            let (op, lock) = w.prepare_mint(&mint, &method, &unit, a, &who)?;
-            Ok(json!({ "operation": op, "lock": lock }))
+            let w = w.clone();
+            let me = who.clone();
+            Ok(self.job_start(&who, move || {
+                let (op, lock) = w.prepare_mint(&mint, &method, &unit, a, &me)?;
+                Ok(json!({ "operation": op, "lock": lock }))
+            }))
         })
     }
 
