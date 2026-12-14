@@ -1,0 +1,391 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Logos.Theme
+import Logos.Controls
+
+// Cashu Wallet - a pure-QML view over cashu_wallet_module. Every call is async (callModuleAsync);
+// anything that talks to a mint is a job the view polls.
+Item {
+    id: root
+    anchors.fill: parent
+
+    readonly property color cBg: Theme.palette.background
+    readonly property color cSurface: Theme.palette.backgroundSecondary
+    readonly property color cBorder: Theme.palette.border
+    readonly property color cText: Theme.palette.text
+    readonly property color cSec: Theme.palette.textSecondary
+    readonly property color cTert: Theme.palette.textTertiary
+    readonly property color cAccent: Theme.palette.primary
+    readonly property color cGood: Theme.palette.success
+    readonly property color cWarn: Theme.palette.warning
+    readonly property color cBad: Theme.palette.error
+
+    property string page: "wallet"
+    property var st: ({ mints: [], grants: [], operations: [], history: [] })
+    property bool loaded: false
+    property string loadError: ""
+    property string toastMsg: ""
+    property var jobs: ({})            // job id -> what to do with the result
+    property string sentToken: ""
+    property string invoice: ""
+    property string invoiceOp: ""
+
+    // ── core calls ──
+    function parse(raw) {
+        var s = String(raw === undefined || raw === null ? "" : raw).trim()
+        for (var i = 0; i < 3 && s.charAt(0) === "\""; i++) { try { s = String(JSON.parse(s)).trim() } catch (e) { return null } }
+        if (s.charAt(0) !== "{" && s.charAt(0) !== "[") return null
+        try { return JSON.parse(s) } catch (e) { return null }
+    }
+    function call(m, a, cb) {
+        var done = function (r) { if (cb) { try { cb(parse(r)) } catch (e) { console.warn("cashu", m, e) } } }
+        if (typeof logos === "undefined" || !logos) { Qt.callLater(function () { done("") }); return }
+        if (typeof logos.callModuleAsync === "function") {
+            try { logos.callModuleAsync("cashu_wallet_module", m, a || [], done, 20000) } catch (e) { Qt.callLater(function () { done("") }) }
+            return
+        }
+        Qt.callLater(function () { try { done(logos.callModule("cashu_wallet_module", m, a || [])) } catch (e) { done("") } })
+    }
+    function toast(t) { toastMsg = t; toastTimer.restart() }
+    function refresh() {
+        call("status", [], function (v) {
+            if (v && v.ok) { st = v; loaded = true; loadError = "" }
+            else if (!loaded) loadError = v && v.error ? v.error : "The wallet module did not answer."
+        })
+    }
+    // Starts a job and runs `then(result)` / shows its error when it ends.
+    function track(v, what, then) {
+        if (!v || !v.ok) { toast((v && v.error) ? v.error : what + ": no answer"); return }
+        if (!v.job) { if (then) then(v); refresh(); return }
+        var j = Object.assign({}, jobs); j[v.job] = { what: what, then: then }; jobs = j
+    }
+    function pollJobs() {
+        for (var id in jobs) (function (id) {
+            call("job", [id], function (v) {
+                if (!v || !v.ok || v.state === "running" || !jobs[id]) return
+                var t = jobs[id], j = Object.assign({}, jobs); delete j[id]; jobs = j
+                if (v.state === "done") { if (t.then) t.then(v.result || {}) }
+                else toast(t.what + ": " + (v.error || "failed"))
+                refresh()
+            })
+        })(id)
+    }
+    function busy() { for (var k in jobs) return true; return false }
+    function fmt(n) { n = Number(n || 0); return n.toLocaleString(Qt.locale(), "f", 0) }
+    function ago(ms) {
+        var s = Math.max(0, (Date.now() - Number(ms || 0)) / 1000)
+        return s < 60 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"
+    }
+    function pendingGrants() { return (st.grants || []).filter(function (g) { return g.state === "pending" }) }
+    function otherGrants() { return (st.grants || []).filter(function (g) { return g.state !== "pending" }) }
+    // every (mint, unit) with its balance, for pickers and the totals
+    function accounts() {
+        var o = []
+        ;(st.mints || []).forEach(function (m) { for (var u in (m.balances || {})) o.push({ mint: m.url, name: m.name || m.url, unit: u, amount: m.balances[u] }) })
+        return o
+    }
+    function short(url) { return String(url || "").replace(/^https?:\/\//, "").replace(/\/$/, "") }
+    function periodText(p) { return ({ day: "a day", week: "a week", month: "a month", total: "in total" })[p] || p }
+
+    Timer { interval: 3000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
+    Timer { interval: 500; repeat: true; running: root.busy(); onTriggered: root.pollJobs() }
+    Timer { id: toastTimer; interval: 5000; onTriggered: root.toastMsg = "" }
+    Connections {
+        target: typeof logos !== "undefined" ? logos : null
+        ignoreUnknownSignals: true
+        function onModuleEvent(module, name, args) { if (module === "cashu_wallet_module") root.refresh() }
+    }
+
+    Rectangle { anchors.fill: parent; color: root.cBg }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 20
+        spacing: 14
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            Text { text: "Cashu Wallet"; color: root.cText; font.pixelSize: 22; font.bold: true }
+            Item { Layout.fillWidth: true }
+            Repeater {
+                model: [["wallet", "Wallet"], ["apps", "Apps"], ["mints", "Mints"], ["activity", "Activity"]]
+                delegate: Btn {
+                    text: modelData[1] + (modelData[0] === "apps" && root.pendingGrants().length ? "  (" + root.pendingGrants().length + ")" : "")
+                    primary: root.page === modelData[0]
+                    onClicked: root.page = modelData[0]
+                }
+            }
+        }
+
+        LogosNotice {
+            visible: root.pendingGrants().length > 0 && root.page !== "apps"
+            Layout.fillWidth: true; severity: LogosNotice.Warning
+            title: "An app asks to spend from your wallet"
+            message: "Open Apps to approve or deny it."
+        }
+        LogosNotice {
+            visible: !root.loaded && root.loadError !== ""
+            Layout.fillWidth: true; severity: LogosNotice.Error
+            title: "The wallet isn't available"; message: root.loadError
+        }
+
+        // ── Wallet ──
+        ScrollView {
+            visible: root.page === "wallet"
+            Layout.fillWidth: true; Layout.fillHeight: true; clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+                width: parent.width; spacing: 14
+
+                Card {
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        H { text: "Balance" }
+                        Text { visible: root.accounts().length === 0; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true
+                               text: "No coins yet. Add a mint under Mints, then receive a token or top up." }
+                        Repeater {
+                            model: root.accounts()
+                            delegate: RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; font.pixelSize: 20; font.bold: true }
+                                Text { text: "at " + modelData.name; color: root.cSec; Layout.fillWidth: true; elide: Text.ElideRight }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        H { text: "Receive" }
+                        Text { text: "Paste a Cashu token. The wallet swaps it at the mint for fresh coins, so whoever sent it can't spend it again."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        LogosTextArea { id: recvBox; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextArea.WrapAnywhere; placeholderText: "cashuB…" }
+                        Btn {
+                            text: "Receive"; primary: true; enabled: recvBox.text.trim().length > 10
+                            onClicked: root.call("receive", [recvBox.text.trim()], function (v) {
+                                root.track(v, "Receive", function (r) { root.toast("Received " + root.fmt(r.amount)); recvBox.text = "" })
+                            })
+                        }
+                    }
+                }
+
+                Card {
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        H { text: "Send" }
+                        Text { text: "Makes a token worth exactly the amount. Whoever gets the token text gets the coins."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        RowLayout {
+                            ComboBox { id: sendAcct; model: root.accounts().map(function (a) { return a.unit + " at " + root.short(a.mint) }); Layout.preferredWidth: 280 }
+                            Field { id: sendAmt; placeholderText: "Amount"; Layout.preferredWidth: 140 }
+                            Btn {
+                                text: "Make token"; primary: true
+                                enabled: sendAcct.currentIndex >= 0 && Number(sendAmt.text) > 0
+                                onClicked: {
+                                    var a = root.accounts()[sendAcct.currentIndex]
+                                    root.call("send", [a.mint, a.unit, Math.floor(Number(sendAmt.text))], function (v) {
+                                        root.track(v, "Send", function (r) { root.sentToken = r.token || "" })
+                                    })
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            visible: root.sentToken !== ""; Layout.fillWidth: true
+                            LogosTextArea { id: sentBox; text: root.sentToken; readOnly: true; Layout.fillWidth: true; Layout.preferredHeight: 80; wrapMode: TextArea.WrapAnywhere }
+                            RowLayout {
+                                Btn { text: "Copy"; onClicked: { sentBox.selectAll(); sentBox.copy(); root.toast("Copied") } }
+                                Btn { text: "Done"; onClicked: root.sentToken = "" }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        H { text: "Top up" }
+                        Text { text: "Mint new coins by paying the mint: bolt11 is a Lightning invoice at a sat mint."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        RowLayout {
+                            ComboBox { id: topMint; model: (root.st.mints || []).map(function (m) { return root.short(m.url) }); Layout.preferredWidth: 220 }
+                            Field { id: topUnit; text: "sat"; Layout.preferredWidth: 80 }
+                            Field { id: topMethod; text: "bolt11"; Layout.preferredWidth: 100 }
+                            Field { id: topAmt; placeholderText: "Amount"; Layout.preferredWidth: 110 }
+                            Btn {
+                                text: "Get invoice"; enabled: topMint.currentIndex >= 0 && Number(topAmt.text) > 0
+                                onClicked: {
+                                    var m = root.st.mints[topMint.currentIndex].url
+                                    root.call("prepare_mint", [m, topMethod.text.trim(), topUnit.text.trim(), Math.floor(Number(topAmt.text))], function (v) {
+                                        if (!v || !v.ok) { root.toast(v && v.error ? v.error : "no answer"); return }
+                                        root.invoiceOp = v.operation
+                                        root.call("start_mint", [v.operation, ""], function (s) { root.track(s, "Top up", root.mintResult) })
+                                    })
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            visible: root.invoice !== ""; Layout.fillWidth: true
+                            Text { text: "Pay this, then press Check:"; color: root.cSec }
+                            LogosTextArea { id: invBox; text: root.invoice; readOnly: true; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextArea.WrapAnywhere }
+                            RowLayout {
+                                Btn { text: "Copy"; onClicked: { invBox.selectAll(); invBox.copy(); root.toast("Copied") } }
+                                Btn { text: "Check"; primary: true; onClicked: root.call("start_mint", [root.invoiceOp, ""], function (s) { root.track(s, "Top up", root.mintResult) }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Apps (grants) ──
+        ScrollView {
+            visible: root.page === "apps"
+            Layout.fillWidth: true; Layout.fillHeight: true; clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+                width: parent.width; spacing: 12
+                Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                       text: "Apps never see your balance. An app can spend only what you allow it here, from one mint, up to a limit per period. You can revoke it any time." }
+                Repeater {
+                    model: root.pendingGrants()
+                    delegate: Card {
+                        border.color: root.cWarn
+                        ColumnLayout {
+                            width: parent.width; spacing: 6
+                            H { text: modelData.app + " asks to spend up to " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
+                            Text { text: "From " + root.short(modelData.mint); color: root.cSec }
+                            Text { visible: !!modelData.reason; text: "The app says: “" + modelData.reason + "”"; color: root.cText; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
+                            RowLayout {
+                                Btn { text: "Allow"; primary: true; onClicked: root.call("decide_grant", [modelData.id, "approve"], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
+                                Btn { text: "Deny"; onClicked: root.call("decide_grant", [modelData.id, "deny"], function () { root.refresh() }) }
+                            }
+                        }
+                    }
+                }
+                Text { visible: (root.st.grants || []).length === 0; text: "No app has asked yet."; color: root.cTert }
+                Repeater {
+                    model: root.otherGrants()
+                    delegate: Card {
+                        opacity: modelData.state === "active" ? 1 : 0.6
+                        RowLayout {
+                            width: parent.width
+                            ColumnLayout {
+                                Layout.fillWidth: true; spacing: 2
+                                Text { text: modelData.app; color: root.cText; font.bold: true }
+                                Text { color: root.cSec; Layout.fillWidth: true; wrapMode: Text.Wrap
+                                       text: modelData.state === "active"
+                                             ? root.fmt(modelData.spent) + " of " + root.fmt(modelData.limit) + " " + modelData.unit + " spent " + (modelData.period === "total" ? "in total" : "this " + modelData.period) + " · " + root.short(modelData.mint)
+                                             : (modelData.state === "denied" ? "Denied" : "Revoked") + " · " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
+                            }
+                            Btn { visible: modelData.state === "active"; text: "Revoke"; onClicked: root.call("decide_grant", [modelData.id, "revoke"], function () { root.refresh() }) }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Mints ──
+        ScrollView {
+            visible: root.page === "mints"
+            Layout.fillWidth: true; Layout.fillHeight: true; clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+                width: parent.width; spacing: 12
+                Card {
+                    ColumnLayout {
+                        width: parent.width; spacing: 8
+                        H { text: "Add a mint" }
+                        Text { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                               text: "A mint holds the value behind your coins: only add mints you trust. The wallet reaches mints through Tor, so they don't see your IP address (https, or an .onion address). A direct connection is only for a mint on this computer or your local network." }
+                        RowLayout {
+                            Field { id: mintUrl; placeholderText: "https://mint.example  or  http://….onion"; Layout.fillWidth: true }
+                            ComboBox { id: mintRoute; model: ["Through Tor", "Direct (local network)"]; Layout.preferredWidth: 200 }
+                            Btn {
+                                text: "Add"; primary: true; enabled: mintUrl.text.trim().length > 8
+                                onClicked: root.call("add_mint", [mintUrl.text.trim(), mintRoute.currentIndex === 0 ? "tor" : "direct"], function (v) {
+                                    root.track(v, "Add mint", function (r) { root.toast("Added " + (r.name || r.mint)); mintUrl.text = "" })
+                                })
+                            }
+                        }
+                        Text { visible: root.busy(); text: "Working… (the first request through Tor can take a minute)"; color: root.cTert }
+                    }
+                }
+                Repeater {
+                    model: root.st.mints || []
+                    delegate: Card {
+                        ColumnLayout {
+                            width: parent.width; spacing: 4
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Text { text: modelData.name || root.short(modelData.url); color: root.cText; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
+                                Btn { text: "Remove"; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
+                            }
+                            Text { text: modelData.url; color: root.cSec; font.pixelSize: 12 }
+                            Text { text: "Units: " + (modelData.units || []).join(", ") + " · " + modelData.coins + " coins"; color: root.cSec; font.pixelSize: 12 }
+                            Repeater {
+                                model: modelData.pending || []
+                                delegate: Text { color: root.cTert; font.pixelSize: 12; text: "Out: " + root.fmt(modelData.amount) + " " + modelData.unit + " with " + modelData.app + ", " + root.ago(modelData.at) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Activity ──
+        ScrollView {
+            visible: root.page === "activity"
+            Layout.fillWidth: true; Layout.fillHeight: true; clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+                width: parent.width; spacing: 6
+                Repeater {
+                    model: root.st.operations || []
+                    delegate: Card {
+                        border.color: root.cWarn
+                        ColumnLayout {
+                            width: parent.width
+                            Text { text: "Waiting: " + modelData.kind + " " + root.fmt(modelData.amount) + " " + modelData.unit + " at " + root.short(modelData.mint); color: root.cText }
+                            Text { visible: !!modelData.error; text: modelData.error || ""; color: root.cWarn; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
+                            Text { text: "The wallet retries this when it starts; nothing is lost while it waits."; color: root.cTert; font.pixelSize: 12 }
+                        }
+                    }
+                }
+                Text { visible: (root.st.history || []).length === 0; text: "Nothing yet."; color: root.cTert }
+                Repeater {
+                    model: root.st.history || []
+                    delegate: RowLayout {
+                        Layout.fillWidth: true
+                        Text { text: root.ago(modelData.at); color: root.cTert; Layout.preferredWidth: 90 }
+                        Text { text: modelData.kind; color: root.cSec; Layout.preferredWidth: 80 }
+                        Text { text: ((modelData.kind === "spent" || modelData.kind === "sent") ? "−" : "+") + root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; Layout.preferredWidth: 120 }
+                        Text { text: (modelData.app !== "user" ? modelData.app + " · " : "") + root.short(modelData.mint); color: root.cTert; Layout.fillWidth: true; elide: Text.ElideRight }
+                    }
+                }
+            }
+        }
+
+        Text { visible: root.toastMsg !== ""; text: root.toastMsg; color: root.cAccent; Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText }
+    }
+
+    function mintResult(r) {
+        if (r.state === "unpaid") { invoice = r.request || ""; toast("Waiting for payment") }
+        else { invoice = ""; invoiceOp = ""; toast("Minted " + fmt(r.amount)) }
+    }
+
+    component Btn: LogosButton {
+        property bool primary: false
+        variant: primary ? LogosButton.Variant.Primary : LogosButton.Variant.Secondary
+        compact: true
+    }
+    component Field: LogosTextField {}
+    component H: Text { color: root.cText; font.pixelSize: 15; font.bold: true; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
+    component Card: Rectangle {
+        default property alias content: inner.data
+        Layout.fillWidth: true
+        implicitHeight: inner.childrenRect.height + 28
+        radius: 10; color: root.cSurface; border.color: root.cBorder
+        Item { id: inner; anchors.fill: parent; anchors.margins: 14 }
+    }
+}

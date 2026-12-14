@@ -13,7 +13,7 @@
 //! direct connection for a mint on the local network.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -110,8 +110,8 @@ struct Job {
 #[derive(Default)]
 pub struct CashuWalletModuleImpl {
     wallet: OnceLock<Arc<Wallet>>,
-    callers: Mutex<Callers>,
-    jobs: Arc<Mutex<HashMap<String, Job>>>,
+    callers: std::sync::Mutex<Callers>,
+    jobs: Arc<std::sync::Mutex<HashMap<String, Job>>>,
 }
 
 fn err(e: &str) -> String {
