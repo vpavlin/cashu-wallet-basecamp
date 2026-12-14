@@ -982,6 +982,10 @@ impl Wallet {
         let cutoff = now_ms().saturating_sub(30 * crate::grants::DAY_MS);
         let _ = self.change(|s| {
             s.grants.retain(|g| !(matches!(g.state, GrantState::Denied | GrantState::Revoked) && g.decided_at.unwrap_or(0) < cutoff));
+            // A mint prepared but never asked for a quote made nothing at the mint: after an hour
+            // nobody is coming back for it.
+            let stale = now_ms().saturating_sub(3_600_000);
+            s.ops.retain(|o| !(matches!(&o.kind, OpKind::Mint { quote: None, .. }) && o.created_at < stale));
             Ok(())
         });
     }
