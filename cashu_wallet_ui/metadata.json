@@ -29,5 +29,7 @@
       "extra_include_dirs": [],
       "extra_link_libraries": []
     }
-  }
+  },
+  "provides": [],
+  "uses": []
 }
