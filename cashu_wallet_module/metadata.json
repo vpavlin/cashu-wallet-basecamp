@@ -1,7 +1,7 @@
 {
   "name": "cashu_wallet_module",
   "display_name": "Cashu Wallet",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "core",
   "interface": "cdylib",
   "concurrency": "single",

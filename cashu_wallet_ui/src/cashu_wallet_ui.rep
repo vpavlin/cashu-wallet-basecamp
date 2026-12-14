@@ -1,0 +1,10 @@
+// The Cashu Wallet view's only way into Logos: its backend (cashu_wallet_ui_backend), which
+// forwards each call to cashu_wallet_module and relays the module's events.
+class CashuWalletUi
+{
+    // Calls a cashu_wallet_module method; the answer comes back as reply(id, result).
+    SLOT(void call(QString id, QString method, QString argsJson))
+    SIGNAL(reply(QString id, QString result))
+    // A cashu_wallet_module event (data is its JSON).
+    SIGNAL(moduleEvent(QString name, QString data))
+}

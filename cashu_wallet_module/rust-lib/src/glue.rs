@@ -27,6 +27,9 @@ use crate::wallet::{normalize, now_ms, random_id, Route, Wallet, USER};
 
 /// The wallet's own view.
 pub const UI: &str = "cashu_wallet_ui";
+/// The wallet app's backend module (Basecamp runs a view's backend as `<app>_backend` and lets
+/// only that view call it), which forwards the view's calls here.
+pub const UI_BACKEND: &str = "cashu_wallet_ui_backend";
 
 pub trait CashuWalletModule: Send + Sync + 'static {
     /// The user: `{ ok, mints: [{ url, name, route, balances, coins, pending, units }], grants,
@@ -141,7 +144,7 @@ impl CashuWalletModuleImpl {
     fn who(&self) -> Who {
         let c = self.callers.lock().unwrap();
         match logos_rust_sdk::current_caller() {
-            LogosCaller::Module { name, .. } if name == UI || c.modules.contains(&name) => Who::User,
+            LogosCaller::Module { name, .. } if name == UI || name == UI_BACKEND || c.modules.contains(&name) => Who::User,
             LogosCaller::Module { name, .. } if !name.is_empty() && name != USER => Who::App(name),
             LogosCaller::Derived { parent, .. } if parent == UI => Who::User,
             LogosCaller::HostAnchor if c.allow_host => Who::User,
@@ -301,7 +304,11 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                 let w = w.clone();
                 let mint = g.mint.clone();
                 let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-                out["job"] = self.job_start(USER, move || w.add_mint(&mint, route))?["job"].clone();
+                // Busy: the decision stands; the mint is added by the app's next mint request.
+                match self.job_start(USER, move || w.add_mint(&mint, route)) {
+                    Ok(j) => out["job"] = j["job"].clone(),
+                    Err(e) => out["mintLater"] = e.into(),
+                }
             }
             Ok(out)
         })
@@ -350,6 +357,13 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             let w = w.clone();
             let me = who.clone();
             Ok(self.job_start(&who, move || {
+                // A grant approved a moment ago may still be adding its mint (or couldn't start
+                // that job while the wallet was busy): add it here first (PA-7, PA-13).
+                let m = normalize(&mint)?;
+                if w.read(|s| !s.mints.contains_key(&m)) {
+                    let route = if crate::wallet::check_route(&m, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
+                    w.add_mint(&m, route)?;
+                }
                 let (op, lock) = w.prepare_mint(&mint, &method, &unit, a, &me)?;
                 Ok(json!({ "operation": op, "lock": lock }))
             })?)

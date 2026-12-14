@@ -695,6 +695,11 @@ impl Wallet {
                 // Some spent, some not, none in flight: keep what is still good instead of retrying a
                 // swap the mint will refuse forever (PA-4).
                 let pending = states.states.iter().any(|s| s.state == cashu::nuts::State::Pending);
+                if pending {
+                    // Another operation at the mint holds some of these coins; it settles them one
+                    // way or the other, and this operation is retried after it.
+                    return Err(format!("{err}; some coins are still in use at the mint, so this is retried later"));
+                }
                 if !pending && states.states.len() == ys.len() && ys.len() == inputs.len() {
                     let is_unspent = |p: &Proof| p.y().ok().is_some_and(|y| states.states.iter().any(|s| s.y == y && s.state == cashu::nuts::State::Unspent));
                     let good: Vec<Proof> = inputs.iter().filter(|p| is_unspent(p)).cloned().collect();

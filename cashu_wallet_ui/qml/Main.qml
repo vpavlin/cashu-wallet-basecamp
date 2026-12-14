@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import Logos.Theme
 import Logos.Controls
 
-// Cashu Wallet - a pure-QML view over cashu_wallet_module. Every call is async (callModuleAsync);
+// Cashu Wallet - a view over cashu_wallet_module, reached through this app's backend module. Every call is async;
 // anything that talks to a mint is a job the view polls.
 Item {
     id: root
@@ -38,14 +38,28 @@ Item {
         if (s.charAt(0) !== "{" && s.charAt(0) !== "[") return null
         try { return JSON.parse(s) } catch (e) { return null }
     }
+    // Every call goes through this app's backend (cashu_wallet_ui_backend), which forwards it to
+    // cashu_wallet_module: the view itself has no access to Logos core.
+    readonly property var backend: (typeof logos !== "undefined" && logos && typeof logos.module === "function") ? logos.module("cashu_wallet_ui") : null
+    property int callSeq: 0
+    property var waiting: ({})          // call id -> callback taking the raw answer
     function call(m, a, cb) {
         var done = function (r) { if (cb) { try { cb(parse(r)) } catch (e) { console.warn("cashu", m, e) } } }
-        if (typeof logos === "undefined" || !logos) { Qt.callLater(function () { done("") }); return }
-        if (typeof logos.callModuleAsync === "function") {
-            try { logos.callModuleAsync("cashu_wallet_module", m, a || [], done, 20000) } catch (e) { Qt.callLater(function () { done("") }) }
-            return
-        }
-        Qt.callLater(function () { try { done(logos.callModule("cashu_wallet_module", m, a || [])) } catch (e) { done("") } })
+        if (!backend) { Qt.callLater(function () { done("") }); return }
+        var id = String(++callSeq)
+        waiting[id] = { done: done, at: Date.now() }
+        try { backend.call(id, m, JSON.stringify(a || [])) } catch (e) { delete waiting[id]; Qt.callLater(function () { done("") }) }
+    }
+    function answered(id, result) {
+        var w = waiting[id]
+        if (!w) return
+        delete waiting[id]
+        w.done(result)
+    }
+    // A call the backend never answered (it was restarting, say) fails after 25 s.
+    function expireCalls() {
+        var now = Date.now()
+        for (var id in waiting) if (now - waiting[id].at > 25000) answered(id, "")
     }
     function toast(t) { toastMsg = t; toastTimer.restart() }
     function refresh() {
@@ -92,10 +106,12 @@ Item {
     Timer { interval: 3000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
     Timer { interval: 500; repeat: true; running: root.busy(); onTriggered: root.pollJobs() }
     Timer { id: toastTimer; interval: 5000; onTriggered: root.toastMsg = "" }
+    Timer { interval: 5000; repeat: true; running: true; onTriggered: root.expireCalls() }
     Connections {
-        target: typeof logos !== "undefined" ? logos : null
+        target: root.backend
         ignoreUnknownSignals: true
-        function onModuleEvent(module, name, args) { if (module === "cashu_wallet_module") root.refresh() }
+        function onReply(id, result) { root.answered(id, result) }
+        function onModuleEvent(name, data) { root.refresh() }
     }
 
     Rectangle { anchors.fill: parent; color: root.cBg }
