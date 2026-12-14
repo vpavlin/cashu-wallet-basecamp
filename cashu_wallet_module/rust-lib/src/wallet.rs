@@ -572,7 +572,16 @@ impl Wallet {
         let quote = match quote {
             Some(q) => q.clone(),
             None => {
-                let q = c.mint_quote(method, op.amount, &op.unit, &lock_key.public_key(), extra)?;
+                // A refused quote request leaves nothing at the mint: forget the operation (a lost
+                // answer, by contrast, may have made a quote, and is asked again later).
+                let q = match c.mint_quote(method, op.amount, &op.unit, &lock_key.public_key(), extra) {
+                    Ok(q) => q,
+                    Err(e) if e.starts_with("the mint refused (4") => {
+                        self.drop_op(&op.id, vec![], None)?;
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 let id = q["quote"].as_str().ok_or("the mint sent no quote id")?.to_string();
                 let request = q["request"].as_str().map(str::to_string);
                 let expiry = q["expiry"].as_u64();
