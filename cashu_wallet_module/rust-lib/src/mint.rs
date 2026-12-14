@@ -1,0 +1,104 @@
+//! A mint's HTTP API (NUT-01..09), over whichever [`Http`] the wallet chose for that mint.
+
+use cashu::nuts::{
+    BlindSignature, BlindedMessage, CheckStateRequest, CheckStateResponse, KeySet, KeySetInfo, KeysResponse, KeysetResponse,
+    MintRequest, MintResponse, Proofs, PublicKey, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::http::Http;
+
+pub struct MintClient<'a> {
+    pub http: &'a dyn Http,
+    /// The mint's base URL without a trailing slash.
+    pub url: String,
+    pub isolation: String,
+}
+
+/// A mint's refusal, with its own error text when it sent one.
+fn refusal(status: u16, body: &[u8]) -> String {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let detail = v["detail"].as_str().or(v["error"].as_str()).map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(body).chars().take(200).collect());
+    format!("the mint refused ({status}): {detail}")
+}
+
+impl<'a> MintClient<'a> {
+    pub fn new(http: &'a dyn Http, url: &str, isolation: &str) -> Self {
+        MintClient { http, url: url.trim_end_matches('/').to_string(), isolation: isolation.to_string() }
+    }
+
+    fn call<T: DeserializeOwned>(&self, method: &str, path: &str, body: Option<Value>) -> Result<T, String> {
+        let bytes = body.map(|b| b.to_string().into_bytes());
+        let (status, out) = self.http.send(method, &format!("{}{}", self.url, path), bytes.as_deref(), &self.isolation)?;
+        if !(200..300).contains(&status) {
+            return Err(refusal(status, &out));
+        }
+        serde_json::from_slice(&out).map_err(|e| format!("the mint's answer to {path}: {e}"))
+    }
+
+    pub fn info(&self) -> Result<Value, String> {
+        self.call("GET", "/v1/info", None)
+    }
+
+    pub fn keysets(&self) -> Result<Vec<KeySetInfo>, String> {
+        Ok(self.call::<KeysetResponse>("GET", "/v1/keysets", None)?.keysets)
+    }
+
+    /// A keyset's keys, checked against its id: a mint can't hand one wallet keys of its own.
+    pub fn keys(&self, id: &str) -> Result<KeySet, String> {
+        let r: KeysResponse = self.call("GET", &format!("/v1/keys/{id}"), None)?;
+        let ks = r.keysets.into_iter().find(|k| k.id.to_string() == id).ok_or("the mint did not send that keyset")?;
+        ks.verify_id().map_err(|e| format!("keyset {id} does not match its keys: {e}"))?;
+        Ok(ks)
+    }
+
+    /// A quote for minting; `method` is bolt11, a custom method such as an allowance, etc.
+    /// `lock` is the NUT-20 key the quote is locked to. `extra` merges into the request.
+    pub fn mint_quote(&self, method: &str, amount: u64, unit: &str, lock: &PublicKey, extra: &Value) -> Result<Value, String> {
+        let mut body = serde_json::json!({ "amount": amount, "unit": unit, "pubkey": lock.to_hex() });
+        if let Value::Object(m) = extra {
+            for (k, v) in m {
+                if !["amount", "unit", "pubkey"].contains(&k.as_str()) {
+                    body[k] = v.clone();
+                }
+            }
+        }
+        self.call("POST", &format!("/v1/mint/quote/{method}"), Some(body))
+    }
+
+    pub fn mint_quote_state(&self, method: &str, quote: &str) -> Result<Value, String> {
+        self.call("GET", &format!("/v1/mint/quote/{method}/{quote}"), None)
+    }
+
+    pub fn mint(&self, method: &str, req: &MintRequest<String>) -> Result<Vec<BlindSignature>, String> {
+        let r: MintResponse = self.call("POST", &format!("/v1/mint/{method}"), Some(serde_json::to_value(req).map_err(|e| e.to_string())?))?;
+        Ok(r.signatures)
+    }
+
+    pub fn swap(&self, inputs: Proofs, outputs: Vec<BlindedMessage>) -> Result<Vec<BlindSignature>, String> {
+        let req = SwapRequest::new(inputs, outputs);
+        let r: SwapResponse = self.call("POST", "/v1/swap", Some(serde_json::to_value(&req).map_err(|e| e.to_string())?))?;
+        Ok(r.signatures)
+    }
+
+    /// NUT-09: the signatures the mint already gave for these outputs (a reply that got lost).
+    pub fn restore(&self, outputs: Vec<BlindedMessage>) -> Result<RestoreResponse, String> {
+        self.call("POST", "/v1/restore", Some(serde_json::to_value(RestoreRequest { outputs }).map_err(|e| e.to_string())?))
+    }
+
+    /// NUT-07: whether coins are spent, by their Y = hash_to_curve(secret).
+    pub fn check_state(&self, ys: Vec<PublicKey>) -> Result<CheckStateResponse, String> {
+        self.call("POST", "/v1/checkstate", Some(serde_json::to_value(CheckStateRequest { ys }).map_err(|e| e.to_string())?))
+    }
+}
+
+/// Paid, for any method: bolt11's `state`, or the custom methods' `amount_paid`.
+pub fn quote_paid(q: &Value, amount: u64) -> bool {
+    matches!(q["state"].as_str(), Some("PAID") | Some("ISSUED")) || q["amount_paid"].as_u64().is_some_and(|p| p >= amount)
+}
+
+/// Already turned into coins (a mint call whose answer we lost).
+pub fn quote_issued(q: &Value, amount: u64) -> bool {
+    q["state"].as_str() == Some("ISSUED") || q["amount_issued"].as_u64().is_some_and(|p| p >= amount)
+}
