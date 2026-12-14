@@ -1,3 +1,5 @@
 target/
 result*
 *.lgx
+logos-rust-sdk-src
+rust-lib/generated

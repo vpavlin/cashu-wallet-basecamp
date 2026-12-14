@@ -1,0 +1,29 @@
+{
+  "name": "cashu_wallet_module",
+  "display_name": "Cashu Wallet",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "cdylib",
+  "concurrency": "single",
+  "category": "wallet",
+  "description": "A Cashu e-cash wallet for Logos: coins from any Cashu mint, reached through Tor (tor_module). Apps spend only within a limit the user approved for them (a grant), and see nothing else of the wallet. Every call to a mint is written down first, so a lost answer never loses coins.",
+  "author": "vpavlin",
+  "main": "cashu_wallet_module_plugin",
+  "dependencies": [
+    { "name": "tor_module", "version": "~0.2.0" }
+  ],
+  "include": [],
+  "capabilities": [],
+  "codegen": {
+    "rust": { "crate": "rust-lib", "trait": "CashuWalletModule", "source": "src/glue.rs" }
+  },
+  "nix": {
+    "rust": {
+      "toolchain": "1.96.0",
+      "packages": { "build": [], "runtime": [] }
+    },
+    "external_libraries": [],
+    "packages": { "build": [], "runtime": [] },
+    "cmake": { "find_packages": [], "extra_include_dirs": [] }
+  }
+}
