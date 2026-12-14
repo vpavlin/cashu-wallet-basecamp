@@ -82,10 +82,11 @@ Item {
     // every (mint, unit) with its balance, for pickers and the totals
     function accounts() {
         var o = []
-        ;(st.mints || []).forEach(function (m) { for (var u in (m.balances || {})) o.push({ mint: m.url, name: m.name || m.url, unit: u, amount: m.balances[u] }) })
+        var ms = st.mints || []
+        ms.forEach(function (m) { for (var u in (m.balances || {})) o.push({ mint: m.url, name: m.name || m.url, unit: u, amount: m.balances[u] }) })
         return o
     }
-    function short(url) { return String(url || "").replace(/^https?:\/\//, "").replace(/\/$/, "") }
+    function shortUrl(url) { return String(url || "").replace(/^https?:\/\//, "").replace(/\/$/, "") }
     function periodText(p) { return ({ day: "a day", week: "a week", month: "a month", total: "in total" })[p] || p }
 
     Timer { interval: 3000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
@@ -177,7 +178,7 @@ Item {
                         H { text: "Send" }
                         Text { text: "Makes a token worth exactly the amount. Whoever gets the token text gets the coins."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         RowLayout {
-                            ComboBox { id: sendAcct; model: root.accounts().map(function (a) { return a.unit + " at " + root.short(a.mint) }); Layout.preferredWidth: 280 }
+                            ComboBox { id: sendAcct; model: root.accounts().map(function (a) { return a.unit + " at " + root.shortUrl(a.mint) }); Layout.preferredWidth: 280 }
                             Field { id: sendAmt; placeholderText: "Amount"; Layout.preferredWidth: 140 }
                             Btn {
                                 text: "Make token"; primary: true
@@ -207,7 +208,7 @@ Item {
                         H { text: "Top up" }
                         Text { text: "Mint new coins by paying the mint: bolt11 is a Lightning invoice at a sat mint."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         RowLayout {
-                            ComboBox { id: topMint; model: (root.st.mints || []).map(function (m) { return root.short(m.url) }); Layout.preferredWidth: 220 }
+                            ComboBox { id: topMint; model: (root.st.mints || []).map(function (m) { return root.shortUrl(m.url) }); Layout.preferredWidth: 220 }
                             Field { id: topUnit; text: "sat"; Layout.preferredWidth: 80 }
                             Field { id: topMethod; text: "bolt11"; Layout.preferredWidth: 100 }
                             Field { id: topAmt; placeholderText: "Amount"; Layout.preferredWidth: 110 }
@@ -253,7 +254,7 @@ Item {
                         ColumnLayout {
                             width: parent.width; spacing: 6
                             H { text: modelData.app + " asks to spend up to " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
-                            Text { text: "From " + root.short(modelData.mint); color: root.cSec }
+                            Text { text: "From " + root.shortUrl(modelData.mint); color: root.cSec }
                             Text { visible: !!modelData.reason; text: "The app says: “" + modelData.reason + "”"; color: root.cText; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
                             RowLayout {
                                 Btn { text: "Allow"; primary: true; onClicked: root.call("decide_grant", [modelData.id, "approve"], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
@@ -274,7 +275,7 @@ Item {
                                 Text { text: modelData.app; color: root.cText; font.bold: true }
                                 Text { color: root.cSec; Layout.fillWidth: true; wrapMode: Text.Wrap
                                        text: modelData.state === "active"
-                                             ? root.fmt(modelData.spent) + " of " + root.fmt(modelData.limit) + " " + modelData.unit + " spent " + (modelData.period === "total" ? "in total" : "this " + modelData.period) + " · " + root.short(modelData.mint)
+                                             ? root.fmt(modelData.spent) + " of " + root.fmt(modelData.limit) + " " + modelData.unit + " spent " + (modelData.period === "total" ? "in total" : "this " + modelData.period) + " · " + root.shortUrl(modelData.mint)
                                              : (modelData.state === "denied" ? "Denied" : "Revoked") + " · " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
                             }
                             Btn { visible: modelData.state === "active"; text: "Revoke"; onClicked: root.call("decide_grant", [modelData.id, "revoke"], function () { root.refresh() }) }
@@ -317,7 +318,7 @@ Item {
                             width: parent.width; spacing: 4
                             RowLayout {
                                 Layout.fillWidth: true
-                                Text { text: modelData.name || root.short(modelData.url); color: root.cText; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                Text { text: modelData.name || root.shortUrl(modelData.url); color: root.cText; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
                                 Btn { text: "Remove"; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
                             }
@@ -346,7 +347,7 @@ Item {
                         border.color: root.cWarn
                         ColumnLayout {
                             width: parent.width
-                            Text { text: "Waiting: " + modelData.kind + " " + root.fmt(modelData.amount) + " " + modelData.unit + " at " + root.short(modelData.mint); color: root.cText }
+                            Text { text: "Waiting: " + modelData.kind + " " + root.fmt(modelData.amount) + " " + modelData.unit + " at " + root.shortUrl(modelData.mint); color: root.cText }
                             Text { visible: !!modelData.error; text: modelData.error || ""; color: root.cWarn; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
                             Text { text: "The wallet retries this when it starts; nothing is lost while it waits."; color: root.cTert; font.pixelSize: 12 }
                         }
@@ -360,7 +361,7 @@ Item {
                         Text { text: root.ago(modelData.at); color: root.cTert; Layout.preferredWidth: 90 }
                         Text { text: modelData.kind; color: root.cSec; Layout.preferredWidth: 80 }
                         Text { text: ((modelData.kind === "spent" || modelData.kind === "sent") ? "−" : "+") + root.fmt(modelData.amount) + " " + modelData.unit; color: root.cText; Layout.preferredWidth: 120 }
-                        Text { text: (modelData.app !== "user" ? modelData.app + " · " : "") + root.short(modelData.mint); color: root.cTert; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Text { text: (modelData.app !== "user" ? modelData.app + " · " : "") + root.shortUrl(modelData.mint); color: root.cTert; Layout.fillWidth: true; elide: Text.ElideRight }
                     }
                 }
             }

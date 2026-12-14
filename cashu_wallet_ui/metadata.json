@@ -1,7 +1,7 @@
 {
   "name": "cashu_wallet_ui",
   "display_name": "Cashu Wallet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "ui_qml",
   "category": "wallet",
   "description": "A Cashu e-cash wallet: balances per mint, receive and send tokens, top up from a mint, and decide which apps may spend how much (grants). Mints are reached through Tor. A view over cashu_wallet_module.",
