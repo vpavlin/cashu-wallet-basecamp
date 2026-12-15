@@ -27,7 +27,7 @@ pub enum SeedSource {
     Restored,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedInfo {
     pub source: SeedSource,
@@ -38,6 +38,13 @@ pub struct SeedInfo {
     pub created_at: u64,
     /// The user said they wrote the phrase down (or restored from it).
     pub confirmed: bool,
+}
+
+/// Never the words or the seed in debug output (S11).
+impl std::fmt::Debug for SeedInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeedInfo").field("source", &self.source).field("created_at", &self.created_at).field("confirmed", &self.confirmed).finish_non_exhaustive()
+    }
 }
 
 impl SeedInfo {

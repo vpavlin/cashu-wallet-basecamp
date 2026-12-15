@@ -100,7 +100,7 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     fn phrase_confirmed(&self, confirmed: bool) -> String;
     /// Restores the coins of a recovery phrase from `mints` (a JSON array of mint URLs: the
     /// phrase doesn't say which mints it was used with). Refused while the wallet holds coins
-    /// unless `force`. The user only. A job: `{ mints: [{ mint, ok, restored | error }] }`.
+    /// unless `force`. The user only. A job: `{ mints: [{ mint, ok, restored, held, kept | error }] }`.
     fn restore_from_phrase(&self, words: String, mints: String, force: bool) -> String;
     /// Swaps coins made before the phrase existed for coins it can restore (each mint keeps its
     /// input fee). The user only. A job: `{ mints: [{ mint, unit, ok, amount | error }] }`.
@@ -534,7 +534,8 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     /// moment later (the host refuses calls to other modules from inside this hook).
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         let dir = std::path::PathBuf::from(&ctx.instance_persistence_path);
-        let callers = std::fs::read_to_string(dir.join("callers.json")).ok();
+        // Only after the directory is private and the file is really ours (S7).
+        let callers = crate::wallet::read_private(&dir.join("callers.json"));
         *self.callers.lock().unwrap() = callers.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let notify: crate::wallet::Notify = Arc::new(|what: &str| emit_changed(what));
         match Wallet::open(dir.join("wallet.json"), Arc::new(TorIpc::default()), Arc::new(Direct::default()), notify) {
@@ -556,7 +557,9 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                             match w.run(&op) {
                                 Ok(_) => emit_changed("wallet"),
                                 Err(e) if e == crate::wallet::ALREADY_DONE => {}
-                                Err(e) => eprintln!("[cashu_wallet] operation {op} still waits: {e}"),
+                                Err(e) => {
+                                    eprintln!("[cashu_wallet] operation {op} still waits: {e}")
+                                }
                             }
                         }
                     }

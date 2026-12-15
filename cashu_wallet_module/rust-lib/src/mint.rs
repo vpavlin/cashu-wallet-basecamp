@@ -20,7 +20,10 @@ pub struct MintClient<'a> {
 fn refusal(status: u16, body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let detail = v["detail"].as_str().or(v["error"].as_str()).map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(body).chars().take(200).collect());
-    format!("the mint refused ({status}): {detail}")
+    match v["code"].as_u64() {
+        Some(code) => format!("the mint refused ({status}): {detail} (code {code})"),
+        None => format!("the mint refused ({status}): {detail}"),
+    }
 }
 
 impl<'a> MintClient<'a> {
