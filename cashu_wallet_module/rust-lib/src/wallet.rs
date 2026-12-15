@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::grants::{Grant, GrantState, Period, MAX_LIMIT, MAX_REASON};
 use crate::http::Http;
-use crate::mint::{quote_issued, quote_nothing_paid, quote_paid, quote_unpaid, MintClient};
+use crate::mint::{payment_proven, quote_issued, quote_nothing_paid, quote_paid, quote_unpaid, MintClient};
 use crate::seed::{derive, SeedInfo, SeedSource};
 
 pub fn now_ms() -> u64 {
@@ -277,7 +277,8 @@ pub struct State {
     #[serde(default)]
     pub scanned: BTreeSet<String>,
     /// Per keyset: counters given back after the mint refused their outputs without signing
-    /// them. The keyset's counter steps back over them while they are its latest (round 2, #2).
+    /// them. The keyset's counter steps back over them while they are its latest (round 2, #2),
+    /// except after a restore (guarantee 2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub spare: BTreeMap<String, BTreeSet<u32>>,
     /// Per keyset: counters of outputs let go of without the mint saying whether it signed them.
@@ -293,6 +294,11 @@ pub struct State {
     /// Per mint: how far a phrase lookup that didn't finish got (round 5, #1).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scan_pos: BTreeMap<String, ScanPos>,
+    /// Every NUT-13 derivation input (`derivation_of`) of every keyset this wallet has known,
+    /// with that keyset's id. Append-only: kept when a mint is removed or its keysets are
+    /// replaced, so a keyset colliding with one known before is still refused (K7; 0.2.7 audit).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derivations: BTreeMap<String, String>,
     /// Keysets being looked up right now: no outputs are made from them meanwhile.
     #[serde(skip)]
     pub scanning: BTreeSet<String>,
@@ -623,10 +629,12 @@ fn refused(err: &str) -> bool {
 /// be a replay of a request that went through with its answer lost, or another device on the same
 /// phrase. Those go to the recovery ladder (NUT-07 on the inputs, NUT-09 on the outputs), and
 /// never release inputs or counters by themselves.
+/// "Token is pending" (11005) and "Quote is pending" (20005) aren't either: the coins or the
+/// payment are held by a request still under way (0.2.7 audit, M1).
 fn definitive(err: &str) -> bool {
-    refused(err) && !matches!(code_of(err), Some(10002 | 11001 | 11003 | 11008 | 20006)) && {
+    refused(err) && !matches!(code_of(err), Some(10002 | 11001 | 11003 | 11005 | 11008 | 20005 | 20006)) && {
         let e = err.to_ascii_lowercase();
-        !(e.contains("already spent") || e.contains("already signed") || e.contains("duplicate outputs") || e.contains("already paid or pending"))
+        !(e.contains("already spent") || e.contains("already signed") || e.contains("duplicate outputs") || e.contains("already paid or pending") || e.contains("pending"))
     }
 }
 
@@ -717,6 +725,9 @@ pub const QUOTE_MIN_LIFE_S: u64 = 3600;
 /// one without (on-chain addresses, BOLT12 offers) stays payable for good, so it never is
 /// (round 6, #1). `due` (+ grace) when known; for older operations the mint's `expiry` plus the
 /// minimum lifetime and grace.
+/// How long a quote without an expiry is kept before the user may force its mint out.
+const FORCED_QUOTE_LIFE_S: u64 = 24 * 3600;
+
 fn quote_over(expiry: Option<u64>, due: Option<u64>, now_s: u64) -> bool {
     let Some(x) = expiry else { return false };
     due.unwrap_or_else(|| x.saturating_add(QUOTE_MIN_LIFE_S)).saturating_add(QUOTE_GRACE_S) < now_s
@@ -791,6 +802,9 @@ impl Wallet {
             (None, Err(e)) => return Err(shown(&e)),
         };
         let mut s = s;
+        // K7 history from the keysets a wallet of an older version already holds.
+        let known: Vec<KeySetInfo> = s.mints.values().flat_map(|e| e.keysets.iter().cloned()).collect();
+        Self::remember_keysets(&mut s, &known);
         let made = Self::ensure_seed(&mut s)?;
         let w = Wallet { file, s: Mutex::new(s), tor, direct, notify, busy: Mutex::new(BTreeMap::new()), refusals: Mutex::new(BTreeMap::new()), max_requests: AtomicU32::new(RESTORE_MAX_REQUESTS) };
         if made {
@@ -923,6 +937,7 @@ impl Wallet {
             e.keysets = keysets.clone();
             e.keysets_at = now_ms();
             e.auto = auto;
+            Self::remember_keysets(s, &keysets);
             Ok(())
         })?;
         if at != url {
@@ -944,6 +959,14 @@ impl Wallet {
     /// wallet knows, at any mint (inactive ones and other units included), or as each other.
     /// The very same keyset id at the same mint is not a collision.
     fn no_collision(s: &State, mint: &str, keysets: &[KeySetInfo]) -> Result<(), String> {
+        // Keysets known before (a removed mint, a replaced keyset list) count too.
+        for k in keysets {
+            if let Some(other) = s.derivations.get(&derivation_of(&k.id)) {
+                if *other != k.id.to_string() {
+                    return Err(format!("{mint} lists a keyset ({}) that would derive the same coin secrets as keyset {other} this wallet used before: a mint can do that on purpose to learn another mint's coins; not using it", k.id));
+                }
+            }
+        }
         let mut seen: BTreeMap<String, (String, Id)> = BTreeMap::new();
         for (u, e) in &s.mints {
             for k in &e.keysets {
@@ -970,6 +993,13 @@ impl Wallet {
         Ok(())
     }
 
+    /// Writes down the derivation inputs of keysets the wallet takes on (K7 history).
+    fn remember_keysets(s: &mut State, keysets: &[KeySetInfo]) {
+        for k in keysets {
+            s.derivations.entry(derivation_of(&k.id)).or_insert_with(|| k.id.to_string());
+        }
+    }
+
     fn overlap_err(mint: &str, other: &str) -> String {
         format!("{mint} shows the same keysets as {other}, which this wallet already uses: it is the same mint under another address, or a copy of it. Remove {other} first to use this address")
     }
@@ -986,15 +1016,20 @@ impl Wallet {
             return Err("the mint still holds coins in this wallet".into());
         }
         // A top-up whose invoice was asked for may have been paid, and a paid one is claimable
-        // for good: it goes only once the mint says it is unpaid, or, when the mint can't be
-        // reached and the user forces it, once its invoice expired (round 3, #3).
+        // for good: it goes only once the mint says it is unpaid (round 3, #3; 0.2.7 audit, M2).
         let invoices: Vec<(String, String, String, bool)> = self.read(|s| {
             let now_s = now_ms() / 1000;
             s.ops
                 .iter()
                 .filter(|o| o.mint == url && o.outputs.is_empty())
                 .filter_map(|o| match &o.kind {
-                    OpKind::Mint { method, quote: Some(q), paid: false, expiry, due, .. } => Some((o.id.clone(), method.clone(), q.clone(), quote_over(*expiry, *due, now_s))),
+                    // A quote without an expiry is never over by itself; one the user forces out
+                    // counts as over a day after it was asked for (a bolt11 invoice's own expiry
+                    // is far shorter).
+                    OpKind::Mint { method, quote: Some(q), paid: false, expiry, due, .. } => {
+                        let over = quote_over(*expiry, *due, now_s) || (force && expiry.is_none() && o.created_at / 1000 + FORCED_QUOTE_LIFE_S < now_s);
+                        Some((o.id.clone(), method.clone(), q.clone(), over))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -1006,15 +1041,14 @@ impl Wallet {
                 match c.mint_quote_state(method, q) {
                     // Only an explicit "nobody paid" (round 5, #4); a custom method's "nothing paid
                     // yet" only when the user forces it out (round 6, #1).
-                    Ok(v) if quote_unpaid(&v) || (force && quote_nothing_paid(&v)) => {
+                    // An invoice not yet over may still be paid, so it goes only once over, even
+                    // forced (0.2.7 audit, H2). A mint that can't be asked keeps it, even forced:
+                    // only the mint's explicit word drops an invoice (0.2.7 audit, M2).
+                    Ok(v) if *over && (quote_unpaid(&v) || (force && quote_nothing_paid(&v))) => {
                         unpaid.insert(id.clone());
                     }
                     Ok(_) => {}
-                    Err(err) if force && *over => {
-                        eprintln!("[cashu] removing a mint that couldn't be asked about an expired invoice: {err}");
-                        unpaid.insert(id.clone());
-                    }
-                    Err(_) => {}
+                    Err(err) => eprintln!("[cashu] the mint couldn't be asked about an invoice, so it stays: {err}"),
                 }
             }
         }
@@ -1070,6 +1104,7 @@ impl Wallet {
             if let Some(other) = Self::overlap(s, mint, &keysets) {
                 return Err(Self::overlap_err(mint, &other));
             }
+            Self::remember_keysets(s, &keysets);
             let e = s.mints.get_mut(mint).ok_or("unknown mint")?;
             e.keysets = keysets;
             e.keysets_at = now_ms();
@@ -1363,12 +1398,19 @@ impl Wallet {
     }
 
     /// Steps a keyset's counter back over given-back counters at its top; forgets those at or
-    /// above it, and keeps at most `SPARE_MAX`.
+    /// above it, and keeps at most `SPARE_MAX`. Stepping back over a counter is using it again,
+    /// under guarantee 1's rule (the mint confirmed it unsigned, no operation holds it), so it is
+    /// done only where that holds: never after a restore, whose counter stays
+    /// `max(current, last signed + 1)` (guarantee 2, R4; 0.2.7 audit).
     fn compact(s: &mut State, k: &str) {
+        Self::compact_with(s, k, true);
+    }
+
+    fn compact_with(s: &mut State, k: &str, step_back: bool) {
         let Some(sp) = s.spare.get_mut(k) else { return };
         let c = s.counters.entry(k.to_string()).or_insert(0);
         sp.retain(|x| *x < *c);
-        while *c > 0 && sp.remove(&(*c - 1)) {
+        while step_back && *c > 0 && sp.remove(&(*c - 1)) {
             *c -= 1;
         }
         while sp.len() > SPARE_MAX {
@@ -2146,6 +2188,12 @@ impl Wallet {
         if ys.iter().any(|y| state_of(y).is_none()) {
             return Err("the mint didn't say where the restored coins stand; looked at again later".into());
         }
+        // Held at the mint by a request under way (another device's, on the same phrase): not
+        // credited; the operation stays until the mint says where they stand (A8, decision 11;
+        // 0.2.7 audit, H3).
+        if ys.iter().any(|y| state_of(y) == Some(cashu::nuts::State::Pending)) {
+            return Err("some restored coins are held at the mint by a request under way; looked at again later".into());
+        }
         let total = coins.len();
         let coins: Vec<(Proof, bool)> = coins.into_iter().zip(&ys).filter(|(_, y)| state_of(y) != Some(cashu::nuts::State::Spent)).map(|(c, _)| c).collect();
         if coins.len() < total {
@@ -2497,11 +2545,14 @@ impl Wallet {
         let r = match state(&now).as_str() {
             "PAID" => now,
             "PENDING" => return Ok(json!({ "state": "pending" })),
+            // A proof of payment with any other state (F16): never paid again, never failed.
+            _ if payment_proven(&now) => return self.melt_proven(op, &c, &now),
             _ => match c.melt(quote, inputs, Self::blinded(&op.outputs)?) {
                 Ok(v) => v,
                 Err(err) => match c.melt_quote_state(quote) {
                     Ok(v) if state(&v) == "PAID" => v,
                     Ok(v) if state(&v) == "PENDING" => return Ok(json!({ "state": "pending" })),
+                    Ok(v) if payment_proven(&v) => return self.melt_proven(op, &c, &v),
                     // The mint refused this very request and the quote isn't paid or under way:
                     // the ladder decides (INVARIANTS 13). NUT-07 on the coins says whether they come
                     // back, NUT-09 on the blank outputs whether this phrase is in use elsewhere
@@ -2516,8 +2567,27 @@ impl Wallet {
         match state(&r).as_str() {
             "PAID" => self.finish_melt(op, &c, &r),
             "PENDING" => Ok(json!({ "state": "pending" })),
+            _ if payment_proven(&r) => self.melt_proven(op, &c, &r),
             _ => self.melt_failed(op, &c, "the mint could not pay the invoice".into()),
         }
+    }
+
+    /// The mint shows a proof of payment (a preimage) but calls the payment something other than
+    /// PAID (INVARIANTS F16, CDK `melt/saga` keeps such a melt pending). The invoice was paid, so
+    /// the coins never come back and a move's invoice at the other mint is kept. Once the mint
+    /// holds every coin as spent it is finished as paid (its change asked for); until then it
+    /// stays, looked at again later.
+    fn melt_proven(&self, op: &Op, c: &MintClient, r: &Value) -> Result<Value, String> {
+        let OpKind::Melt { inputs, .. } = &op.kind else { unreachable!() };
+        let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
+        let held = "the mint shows a proof that the invoice was paid but doesn't call the payment done; the coins stay with it, looked at again later";
+        let states = c.check_state(ys).map_err(|_| held.to_string())?;
+        if !inputs.is_empty() && states.states.len() == inputs.len() && states.states.iter().all(|s| s.state == cashu::nuts::State::Spent) {
+            let mut paid = r.clone();
+            paid["state"] = "PAID".into();
+            return self.finish_melt(op, c, &paid);
+        }
+        Err(held.into())
     }
 
     /// The mint forgot the quote (purged, expired): the coins tell. Spent means it was paid,
@@ -2575,6 +2645,7 @@ impl Wallet {
     fn finish_melt(&self, op: &Op, c: &MintClient, r: &Value) -> Result<Value, String> {
         let OpKind::Melt { inputs, pays, .. } = &op.kind else { unreachable!() };
         let given: Vec<BlindSignature> = serde_json::from_value(r["change"].clone()).unwrap_or_default();
+        let refetched = given.is_empty();
         // Each signature with its blank output, and the blank outputs the mint confirms it
         // never signed (their counters are free again).
         let pairs: Vec<(Output, BlindSignature)>;
@@ -2618,7 +2689,25 @@ impl Wallet {
                 }
             }
         }
-        let change = self.unblind_change(&op.mint, &pairs)?;
+        let mut change = self.unblind_change(&op.mint, &pairs)?;
+        if refetched && !change.is_empty() {
+            // Change fetched again (NUT-09) is checked like any restored coin (A8; 0.2.7 audit,
+            // H3): held at the mint, the payment waits; spent, it isn't taken.
+            let ys: Vec<PublicKey> = change.iter().map(|p| p.y().map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+            let st = c.check_state(ys.clone()).map_err(|e| format!("paid, but where the change stands couldn't be asked yet ({e}); looked at again later"))?;
+            let state_of = |y: &PublicKey| st.states.iter().find(|x| x.y == *y).map(|x| x.state);
+            if ys.iter().any(|y| state_of(y).is_none()) {
+                return Err("paid, but the mint didn't say where the change stands; looked at again later".into());
+            }
+            if ys.iter().any(|y| state_of(y) == Some(cashu::nuts::State::Pending)) {
+                return Err("paid, but the change is held at the mint by a request under way; looked at again later".into());
+            }
+            let n = change.len();
+            change = change.into_iter().zip(&ys).filter(|(_, y)| state_of(y) != Some(cashu::nuts::State::Spent)).map(|(p, _)| p).collect();
+            if change.len() < n {
+                eprintln!("[cashu] {} coins of a payment's change were already spent; not taking them", n - change.len());
+            }
+        }
         let back = sum(&change);
         // Change is at most what was left of the coins after the invoice (S9): more is a mint
         // making up coins, and the payment stays until it answers properly.
@@ -3508,6 +3597,8 @@ impl Wallet {
             if !same_seed(s) {
                 return Err(PHRASE_CHANGED.into());
             }
+            Self::no_collision(s, mint, &keysets)?;
+            Self::remember_keysets(s, &keysets);
             if ids.iter().any(|k| s.scanning.contains(k)) {
                 return Err(LOOKING_UP.into());
             }
@@ -3740,6 +3831,13 @@ impl Wallet {
                         s.lost.remove(k);
                     }
                 }
+                // The pool counts as at stake (guarantee 3): never rebuilt past what
+                // `MAX_UNSETTLED` leaves next to held and lost counters. The highest are kept;
+                // the others stay unused, as the mint already sees them (0.2.7 audit).
+                let room = MAX_UNSETTLED.saturating_sub(held.len() + s.lost.get(k).map_or(0, |l| l.len()));
+                while free.len() > room {
+                    free.pop_first();
+                }
                 if free.is_empty() {
                     s.spare.remove(k);
                 } else {
@@ -3747,7 +3845,7 @@ impl Wallet {
                 }
                 let next = if uncounted { next.max(s.counters.get(k).copied().unwrap_or(0)) } else { next };
                 s.counters.insert(k.clone(), next);
-                Self::compact(s, k);
+                Self::compact_with(s, k, false);
             }
             s.scan_floor.remove(mint);
             s.scan_pos.remove(mint);

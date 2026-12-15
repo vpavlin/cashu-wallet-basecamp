@@ -127,8 +127,10 @@ pub fn quote_issued(q: &Value, amount: u64) -> bool {
 /// `paid: false`. Anything else (no answer, a state we don't know, something paid, a custom
 /// method's `amount_paid: 0`, which only says "nothing yet") is not taken as unpaid (round 5,
 /// #4; round 6, #1).
+/// Something paid into it (`amount_paid` above 0) wins over a stale or partial `UNPAID`
+/// (0.2.7 audit, H2).
 pub fn quote_unpaid(q: &Value) -> bool {
-    if q["issued"].as_bool() == Some(true) || q["paid"].as_bool() == Some(true) || q["amount_issued"].as_u64().is_some_and(|x| x > 0) {
+    if q["issued"].as_bool() == Some(true) || q["paid"].as_bool() == Some(true) || q["amount_issued"].as_u64().is_some_and(|x| x > 0) || q["amount_paid"].as_u64().is_some_and(|x| x > 0) {
         return false;
     }
     match q["state"].as_str() {
@@ -140,5 +142,21 @@ pub fn quote_unpaid(q: &Value) -> bool {
 /// Nothing paid into the quote so far (a custom method's `amount_paid: 0` too). Only for a
 /// mint the user forces out: it may still be paid later.
 pub fn quote_nothing_paid(q: &Value) -> bool {
+    if q["amount_paid"].as_u64().is_some_and(|x| x > 0) {
+        return false;
+    }
     quote_unpaid(q) || (q["state"].is_null() && q["paid"].is_null() && q["amount_paid"].as_u64() == Some(0) && q["amount_issued"].as_u64().unwrap_or(0) == 0)
+}
+
+/// The mint shows proof that a melt's invoice was paid: a bolt11 preimage, or a NUT-05
+/// `payment_proof` (INVARIANTS F16). Whatever its `state` says, such a payment is never failed.
+pub fn payment_proven(v: &Value) -> bool {
+    let set = |x: &Value| match x {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    set(&v["payment_preimage"]) || set(&v["payment_proof"])
 }

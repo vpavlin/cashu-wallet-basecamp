@@ -1,7 +1,8 @@
 # Cashu Wallet: invariants
 
 What this wallet guarantees, under which faults, and where each guarantee is enforced and
-tested. Written for wallet module 0.2.7 / UI 0.4.7.
+tested. Written for wallet module 0.2.7 / UI 0.4.7; revised for 0.2.8 / 0.4.8 after the
+0.2.7 design audit (findings H1–H3, M1–M5, marked "0.2.7 audit" in the code).
 
 Sources: [research/cashu-wallets-2026-12.md](research/cashu-wallets-2026-12.md) ("research"
 below). It reads the NUTs (`legacy/`, the binding text for cdk 0.18.x), CDK 0.18.8, nutshell,
@@ -19,21 +20,28 @@ cashu-ts, and published audits and incidents. Ids like C1, A3 and F6 refer to it
    it (decision 3).
 2. **Counters never go down** (C2). Restoring sets the counter to
    `max(current, last signed + 1)` and never adds to it (R4, decision 2). Neither a keyset
-   refresh nor a phrase lookup sets a counter lower.
+   refresh nor a phrase lookup sets a counter lower, and a lookup never steps it back over
+   free counters below it (they stay in the pool). Outside a lookup the counter steps back only
+   over given-back counters at its very top, which is using them again under guarantee 1's
+   rule (the mint confirmed them unsigned and no operation holds them); nothing else lowers it.
 3. **Gaps stay below what any restore crosses** (C6, open question 8.1). Per keyset, the
    counters below the highest signed one that may end up unused stay below 190: those held by
    unfinished operations, those given back, and those let go of. That keeps a gap inside
    nutshell-, CDK- and cashu-ts-style restore windows (NUT-13 sets 3 × 100). This wallet's own
    restore looks 5 × 100 ahead. `MAX_UNSETTLED = 180 < SPEC_GAP = 190 < 500` is checked at
    compile time. Apps get at most 60 of those counters, and the user's largest operation always
-   fits. **ours** (the number)
+   fits. A lookup rebuilds the pool of free counters only up to what `MAX_UNSETTLED` leaves next
+   to held and lost ones (the highest are kept; the others are holes the mint already has and
+   stay unused). **ours** (the number)
 4. **Counters are per full keyset id** and survive deactivation (C5).
 5. **Derivation inputs never collide** (K7). The wallet refuses a keyset whose NUT-13
    derivation input equals that of a keyset it already knows, whether at another mint, in
    another unit at the same mint, or inactive. For a `00…` id the input is
    `first 8 bytes mod (2^31 − 1)`; for a `01…` id it is the whole id. The check runs when a
    mint is added (by the user, or by itself from a received token), on every keyset refresh and
-   on restore. (Conduition's NUT-13 disclosure, research §4.3.)
+   on restore. The inputs of every keyset the wallet ever knew are kept in an append-only set
+   (`State.derivations`): removing a mint or replacing its keyset list doesn't forget them.
+   (Conduition's NUT-13 disclosure, research §4.3.)
 
 ### Crediting and accounting
 
@@ -45,14 +53,17 @@ cashu-ts, and published audits and incidents. Ids like C1, A3 and F6 refer to it
    DLEQ proof must prove the mint's key; an incomplete proof doesn't parse.
 8. **Inputs leave the balance before the request and come back only after a definitive
    refusal or the mint's own word** (A4). Definitive means a 4xx refusal other than 11001,
-   10002, 11003, 11008 or 20006. The mint's word means NUT-07 says UNSPENT, or a melt quote is
-   UNPAID. A timeout, a 5xx, a 429, a lost answer, "already spent" or "already signed" never
-   releases anything; those go to the recovery ladder (guarantee 13).
+   10002, 11003, 11005, 11008, 20005 or 20006, and not worded as "pending". The mint's word
+   means NUT-07 says UNSPENT, or a melt quote is UNPAID with no proof of payment (guarantee
+   15). A timeout, a 5xx, a 429, a lost answer, "already spent", "already signed" or "pending"
+   never releases anything; those go to the recovery ladder (guarantee 13).
 9. **Change is never more than what was left** of the inputs (A5): a melt's change above
    `inputs − amount` is not taken.
 10. **Restored coins the mint holds as PENDING are held, not credited** (A8, open question
     8.11, decision 11). The wallet credits them once NUT-07 says UNSPENT and drops them once it
-    says SPENT.
+    says SPENT. This holds on every path that takes in coins found with NUT-09: a phrase lookup
+    (`held`), an operation's outputs fetched again (`restore_op`: the operation waits), and a
+    payment's change fetched again (`finish_melt`: the payment waits).
 
 ### Restore
 
@@ -74,9 +85,16 @@ cashu-ts, and published audits and incidents. Ids like C1, A3 and F6 refer to it
     retries the rest.
 15. **A melt is never failed while the mint may still pay it** (L5, F16, F17). PENDING waits
     with no time limit. UNPAID releases the coins only if NUT-07 says they are unspent.
+    **F16: a melt the mint shows a proof of payment for (`payment_preimage`, `payment_proof`) is
+    paid, whatever its `state` says.** Its coins never come back and a move's invoice at the
+    other mint is kept. It is finished as paid (change fetched) once NUT-07 says every coin is
+    spent; until then it waits, visibly, as CDK's melt saga does.
 16. **Quotes** (Q1–Q4): a paid quote is always minted, whatever its expiry. The wallet drops an
-    unpaid bolt11 top-up only when the mint explicitly answers UNPAID after the quote's expiry
-    (decision 8).
+    unpaid bolt11 top-up only when the mint explicitly answers UNPAID with nothing paid
+    (`amount_paid` 0 or absent) after the quote's expiry (decision 8). This holds for the
+    periodic clean-up and for removing a mint, forced or not. A mint that can't be asked keeps
+    the invoice, and so its entry. A quote the mint gave no expiry for counts as over, for a
+    forced removal only, one day after it was asked for.
 
 ### Mints and keysets
 
@@ -116,7 +134,10 @@ Handled (the fuzzer injects each of these; see §5):
 | Hostile answers (F14, F15): forged or extra signatures, missing DLEQ, wrong keys, garbage | Rejected before any coin is credited (guarantees 7, 11) |
 | Melt PENDING for any length of time (F17) | Waits, shown in the UI (guarantee 15) |
 | Apps that misbehave (F24): forged, spent or foreign tokens, change that doesn't verify | Refused; refusals are rate-limited per app |
-| Copied keysets / colliding derivation inputs (K7) | Refused (guarantee 5) |
+| Copied keysets / colliding derivation inputs (K7), also with a keyset of a mint since removed | Refused (guarantee 5) |
+| Melt proven paid (preimage) but reported UNPAID or FAILED (F16), with the coins spent, held, or let go of | Never failed; finished once the coins are spent, else waits (guarantee 15) |
+| Checkstate answers partial, empty, garbled, or a coin transiently PENDING | Decide nothing; PENDING coins are never credited (guarantees 8, 10) |
+| Crash right before a request (after writing it down) or right after one | Reopened from the file; the ladder settles it |
 
 Detected and stopped, not supported (decision 4):
 
@@ -168,7 +189,24 @@ expiry uses the clock).
 13. **K7 is enforced everywhere a keyset enters the wallet**: add_mint (user or token), keyset
     refresh and restore.
 14. **CDK's error split** (`definitive()` in `wallet.rs`): only definitive errors release
-    inputs.
+    inputs. "Pending" refusals (11005, 20005) are ambiguous (0.2.7 audit).
+15. **F16 as CDK does it** (0.2.7 audit): a proof of payment beats the state field. A mint
+    that shows a preimage but has let go of the coins leaves the payment waiting rather than
+    the wallet guessing (paying twice or dropping a paid move are both worse).
+16. **No invoice is dropped on a transport error** (0.2.7 audit), even when the user forces a
+    mint out.
+
+## 3a. Known limitations
+
+- **R8 / C7, quote recovery from the phrase alone.** NUT-20 quote lock keys are random, not
+  derived from the phrase, and quote ids live only in the wallet file. A top-up that was paid
+  but not yet minted when the wallet file is lost can't be recovered from the phrase.
+  Deriving the lock keys would not fix this on its own: mints offer no way to list quotes by
+  key, so the quote id would still have to survive somewhere else. The quote id is written to
+  the file before the invoice is shown (R8's "persist before showing"), so this only bites on
+  loss of the file itself. Deferred.
+- A mint that shows a preimage and keeps the coins unspent forever leaves the payment waiting
+  forever (guarantee 15). The coins stay out of the balance; the UI shows the reason.
 
 ## 4. Invariant → code → test
 
@@ -179,20 +217,20 @@ local nutshell and CDK mints.
 | # | Invariant | Enforced by | Tested by |
 |---|---|---|---|
 | 1 | No counter reuse (C1, C4) | `make_outputs` (reserve in the op's state change), `save` (fsync + rename), `verified_unsigned`, `give_back`, `abandon` | `tests::outputs_come_from_the_seed_and_never_reuse_a_counter`, `regress::counters_come_back_only_when_the_mint_says_unsigned`, `regress::a_refused_operation_reserves_no_counters`, fuzz C1 (mint-side: an output signed for one request, sent in another) |
-| 2 | Counters monotone; restore = max (C2, R4) | `restore_mint` (`kp.signed_to.max(floor)`), `skip_ahead` | `regress::after_a_restore_new_coins_never_reuse_the_phrases_counters`, `regress::a_lookup_does_not_rewind_below_an_operation_under_way`, fuzz C1 |
-| 3 | Gap < 190 (C6) | `MAX_UNSETTLED`, `SPEC_GAP`, const asserts, `unsettled` | `regress::counters_at_stake_are_capped_below_the_restore_gap`, `regress::concurrent_refusals_leave_no_gap_a_restore_cannot_cross`, `regress::failed_sends_leave_no_gap_a_restore_cannot_cross`, `regress::split_and_gap_fit_together`, fuzz R1 |
-| 5 | K7 derivation collisions | `derivation_of`, `no_collision` (in `add_mint_as`, `refresh_keysets`, `restore_mint`), `overlap` | `regress::a_keyset_with_a_colliding_derivation_is_refused`, `regress::the_same_keysets_under_another_url_are_refused`, fuzz (copycat mint never added) |
+| 2 | Counters monotone; restore = max (C2, R4) | `restore_mint` (`kp.signed_to.max(floor)`, `compact_with(…, false)`), `compact`, `skip_ahead` | `regress::after_a_restore_new_coins_never_reuse_the_phrases_counters`, `regress::a_lookup_does_not_rewind_below_an_operation_under_way`, `regress::a_restore_never_steps_the_counter_back`, fuzz C1 |
+| 3 | Gap < 190 (C6) | `MAX_UNSETTLED`, `SPEC_GAP`, const asserts, `unsettled` | `regress::counters_at_stake_are_capped_below_the_restore_gap`, `regress::concurrent_refusals_leave_no_gap_a_restore_cannot_cross`, `regress::failed_sends_leave_no_gap_a_restore_cannot_cross`, `regress::split_and_gap_fit_together`, fuzz R1 (pool rebuild capped in `restore_mint`) |
+| 5 | K7 derivation collisions | `derivation_of`, `no_collision` (in `add_mint_as`, `refresh_keysets`, `restore_mint`), `State.derivations` + `remember_keysets` (append-only history), `overlap` | `regress::a_keyset_with_a_colliding_derivation_is_refused`, `regress::a_collision_with_a_removed_mints_keyset_is_refused`, `regress::the_same_keysets_under_another_url_are_refused`, fuzz (copycat and residue-colliding mints never added) |
 | 6 | A coin held once (A1) | `add_coins`, `all_secrets` | `regress::coins_are_credited_once`, `regress::p6e_resume_credits_once`, `tests::an_operation_finished_twice_credits_once`, fuzz A2 |
 | 7 | Signature/DLEQ checked before credit (A3) | `unblind`, `unblind_change`, `receive` (DLEQ on received coins), `missing_nuts` (NUT-12) | `regress::a_token_with_a_bad_dleq_is_refused`, `regress::a_forged_token_is_swapped_once_and_dropped`, fuzz A3 (hostile answers: forged C, stripped DLEQ, extra signatures, wrong keys) |
-| 8 | Inputs released only on definitive refusal or NUT-07 (A4, L4) | `definitive`, `refused`, `run_swap_at`, `run_melt`, `melt_failed` | `regress::a_lost_swap_answer_and_a_failed_lookup_keep_the_operation`, `regress::a_send_whose_answer_is_lost_is_kept_and_finished`, `regress::no_states_decide_nothing`, fuzz A1/A3 |
+| 8 | Inputs released only on definitive refusal or NUT-07 (A4, L4) | `definitive`, `refused`, `run_swap_at`, `run_melt`, `melt_failed` | `regress::pending_refusals_are_not_definitive`, `regress::a_lost_swap_answer_and_a_failed_lookup_keep_the_operation`, `regress::a_send_whose_answer_is_lost_is_kept_and_finished`, `regress::no_states_decide_nothing`, fuzz A1/A3 |
 | 9 | Change ≤ what was left (A5) | `finish_melt` | `tests::a_hostile_fee_neither_overflows_nor_counts_past_the_cap`, fuzz A3 |
-| 10 | Restored PENDING coins held (A8) | `restore_mint` (`held`), `check_held` (startup and the 120 s loop in `glue.rs`) | fuzz R ("held coins never settled" at the end of every sequence) |
+| 10 | Restored PENDING coins held (A8) | `restore_mint` (`held`), `restore_op`, `finish_melt` (NUT-09 change), `check_held` (startup and the 120 s loop in `glue.rs`) | `regress::restored_pending_outputs_are_not_credited`, fuzz A8 (no coin just answered PENDING is credited), fuzz R ("held coins never settled" at the end of every sequence) |
 | 11 | Restore completeness (R1–R3) | `restore_mint` | `regress::coins_made_after_a_restore_are_found_by_the_next_restore`, `regress::a_long_lived_wallet_is_looked_up`, `regress::a_lookup_cut_short_resumes`, live `restore_live`, fuzz R1 (a fresh device restores every coin held) and A1 (every unspent coin of the phrase is held or out in a token) |
 | 12 | Restore safe on a live wallet (R5) | `restore_mint` under the mint lock, `Restoring` guard | `regress::one_restore_at_a_time_and_no_coins_made_meanwhile`, `regress::a_rescan_does_not_credit_a_token_still_out`, `regress::a_settled_token_is_not_restored_and_is_forgotten_once_redeemed` |
 | 13 | Recovery ladder (L3) | `run_swap_at`, `run_mint`, `run_melt`, `restore_op`, `verify_lost` | `regress::a_lost_swap_answer_and_a_failed_lookup_keep_the_operation`, `regress::a_paid_top_up_is_rekeyed_when_the_mint_cant_be_asked`, live `melt_live`, fuzz (lost answers + crashes) |
 | 14 | Everything ends or waits visibly (L2) | `run`, `retryable`, `stuck`, overview `elsewhere`/`operations` | fuzz L (end of every sequence: only unpaid invoices or "phrase used elsewhere" mints may hold operations) |
-| 15 | Melt PENDING waits (L5) | `run_melt` | `tests::a_failed_payment_whose_coins_were_all_spent_is_paid`, fuzz (the mint leaves payments PENDING across steps) |
-| 16 | Quotes (Q1–Q4) | `expire_quotes`, `USER_MINT_METHODS` (`glue.rs`) | `regress::open_quotes_are_bounded_and_expire`, `regress::quotes_without_expiry_are_never_over`, `regress::a_move_invoice_being_paid_is_not_expired`, `tests::an_unpaid_move_is_dropped_after_a_day_unless_a_payment_runs` |
+| 15 | Melt PENDING waits (L5); proof of payment wins (F16) | `run_melt`, `melt_proven`, `payment_proven` (`mint.rs`) | `tests::a_failed_payment_whose_coins_were_all_spent_is_paid`, `regress::a_melt_with_a_preimage_is_never_failed`, fuzz (PENDING across steps; F16: no coin of a proven payment back in the balance, no proven move invoice dropped) |
+| 16 | Quotes (Q1–Q4) | `expire_quotes`, `remove_mint`, `quote_unpaid` / `quote_nothing_paid` (`amount_paid`), `USER_MINT_METHODS` (`glue.rs`) | `regress::a_quote_with_something_paid_is_never_unpaid`, `regress::a_live_unpaid_invoice_keeps_its_mint_even_forced`, `regress::a_mint_with_a_paid_top_up_is_not_removed`, `regress::open_quotes_are_bounded_and_expire`, `regress::quotes_without_expiry_are_never_over`, `regress::a_move_invoice_being_paid_is_not_expired`, `tests::an_unpaid_move_is_dropped_after_a_day_unless_a_payment_runs` |
 | 17 | NUT-07/09/12 required | `REQUIRED_NUTS`, `missing_nuts`, `add_mint_as` | `regress::a_mint_without_restore_is_refused`, fuzz (no-NUT-09 mint never added) |
 | 18 | Active keysets only (K1, K3) | `active_keyset`, `refresh_keysets`, `outputs_refused`, `mint.rs keys()` (`verify_id`) | `regress::a_rotation_doesnt_drop_a_token`, `regress::coins_are_made_on_the_new_keyset_after_a_rotation`, `regress::a_paid_top_up_mints_past_a_rotation`, fuzz (rotation) |
 | 19 | final_expiry warning | overview `finalExpiry`, UI | (UI only) |
@@ -204,12 +242,17 @@ local nutshell and CDK mints.
 
 `rust-lib/src/fuzz.rs` is a model-based randomized test. A mock of two mints injects
 faults: requests lost before they arrive (timeouts, 503, 429) and answers lost after the mint
-acted. Some lost answers come with a crash, after which the wallet is reopened from its file.
+acted. Some lost answers come with a crash, and so do some lost requests (a crash right after
+the wallet wrote down what it was about to ask): every request follows a write, so both sides
+of every persist/await boundary are hit. After a crash the wallet is reopened from its file.
 The mock also rotates keysets, runs a second device on the same phrase, never replays (no
 NUT-19), and sends hostile answers: forged or extra signatures, stripped DLEQ, wrong keys and
-garbage. Apps hand in forged and spent tokens. A copycat mint serves another mint's keyset,
-and one mint lacks NUT-09. The mint itself leaves payments PENDING, pays them later, or fails
-them. Operations: top-up (paid or not), send, receive (our own token, outside tokens), melt,
+garbage, and checkstate answers that are partial, empty, garbled or say a coin is PENDING
+for a moment. Apps hand in forged and spent tokens. A copycat mint serves another mint's
+keyset, another lists a keyset whose derivation residue collides with one the wallet knows,
+and one mint lacks NUT-09. The mint itself leaves payments PENDING, pays them later, fails
+them, or pays them and shows the preimage while calling them UNPAID or FAILED (F16), with the
+coins spent, still held, or let go of. Operations: top-up (paid or not), send, receive (our own token, outside tokens), melt,
 move, app spend / settle / reclaim, restore, skip ahead, remove mint, add mint, retry all.
 
 After every step it checks:
@@ -217,15 +260,22 @@ After every step it checks:
 - **A2**: no coin is held twice;
 - **A3**: every coin in the balance is one the mint signed and holds as unspent;
 - the balance equals the sum of the coins held;
-- **C4**: no mint is marked "phrase used elsewhere" while only one device is in use.
+- **C4**: no mint is marked "phrase used elsewhere" while only one device is in use;
+- **A8**: no coin the mint just answered PENDING is newly credited;
+- **F16**: no coin of a payment the mint proved paid is back in the balance.
 
 At the end of every sequence, with the faults off and the mint settling its payments:
-- **L**: every operation is finished, or waits visibly;
+- **L**: every operation is finished, or waits visibly (an unpaid invoice, a mint marked
+  "phrase used elsewhere", or a payment proven paid whose coins the mint let go of);
+- **F16**: no invoice a proven payment paid is dropped unissued;
 - **R**: no restored coins are left held;
 - **R1**: a fresh device restoring the phrase finds every coin held;
 - **A1**: every unspent coin of the phrase is held by the wallet or is out in a token.
 
-Restore checks are skipped in sequences where a second device was used.
+With a second device or a wallet file put back from an old copy (decision 4: detected, not
+supported), R1 and A1 are checked in a weaker form that still holds: R1 for coins the mint
+holds as unspent at mints not marked "phrase used elsewhere", A1 for coins neither device
+accounts for.
 
 Runs are replayable: the mint keys, the phrase, every choice and every fault come from the
 seed. `FUZZ_ITERS` (default 24, under a minute) sets the number of sequences, `FUZZ_STEPS`

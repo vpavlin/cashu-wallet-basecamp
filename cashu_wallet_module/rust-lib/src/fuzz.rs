@@ -12,8 +12,15 @@
 //! a crash mid-operation (the wallet is reopened from its file), keyset rotation, a second
 //! device on the same phrase, no NUT-19 (a repeated request is served again, not replayed),
 //! hostile answers (forged or extra signatures, stripped DLEQ, wrong keys, garbage), forged and
-//! spent tokens handed to the wallet by apps, a mint copying another's keyset (K7) and a mint
-//! without NUT-09 (decisions 5/6).
+//! spent tokens handed to the wallet by apps, a mint copying another's keyset (K7), a mint
+//! listing a keyset whose 31-bit derivation residue collides with a known one (K7, also after
+//! the mint it collides with was removed) and a mint without NUT-09 (decisions 5/6).
+//! Since 0.2.8 (0.2.7 audit): a melt the mint proves paid (preimage) while calling it UNPAID or
+//! FAILED (F16); checkstate answers that are partial, garbled, or transiently PENDING (no coin
+//! answered PENDING may be credited, A8); a crash before a request as well as after (every
+//! request follows a write, so both sides of every persist/await boundary); and the restore
+//! checks R1/A1 in their weaker, still-true form when a second device or a rolled-back file
+//! is in play.
 use super::*;
 use cashu::dhke::{hash_to_curve, sign_message, verify_message};
 use cashu::nuts::Keys;
@@ -26,6 +33,16 @@ const M2: &str = "https://fz2.test";
 const COPY: &str = "https://copycat.test";
 /// Doesn't say it serves NUT-09 (decisions 5/6): never added.
 const NO9: &str = "https://no9.test";
+/// Lists a keyset whose 31-bit derivation residue equals M1's first keyset's (K7): never added.
+const COLL: &str = "https://collide.test";
+
+/// A keyset id with the same NUT-13 derivation input as `id` (a `00` id: same first 8 bytes
+/// mod 2^31 - 1).
+fn colliding(id: &Id) -> Id {
+    let b = id.to_bytes();
+    let v = u64::from_be_bytes(b[..8].try_into().unwrap()) + 0x7FFF_FFFF;
+    Id::from_str(&hex::encode(v.to_be_bytes())).unwrap()
+}
 const APP: &str = "fuzz_app";
 const G: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
@@ -74,6 +91,8 @@ struct Melt {
     sum_in: u64,
     outs: Vec<BlindedMessage>,
     change: Vec<BlindSignature>,
+    /// A proof of payment the mint shows (F16).
+    preimage: Option<String>,
 }
 
 #[derive(Default)]
@@ -144,6 +163,10 @@ struct World {
     n: u64,
     /// Faults injected: request lost before, answer lost after, crash, hostile answer.
     stats: [u64; 4],
+    /// Coins (Y) a checkstate answered PENDING during the current step (A8).
+    told_pending: HashSet<String>,
+    /// Mint quotes whose invoice a melt the mint proved paid paid (F16): never dropped.
+    proven_invoices: HashSet<String>,
     /// How hard faults come in this sequence: 1 to 3 times the base rates.
     heat: u64,
 }
@@ -178,15 +201,47 @@ impl World {
         let amounts = binary_of(over);
         let outs: Vec<(BlindedMessage, u64)> = mt.outs.iter().cloned().zip(amounts).collect();
         mt.state = "PAID".into();
+        mt.preimage = Some(format!("{:064x}", mt.amount));
         let inv = mt.invoice.clone();
         let change = m.sign(&outs, &format!("m:{q}"));
         m.melts.get_mut(q).unwrap().change = change;
         self.invoice_paid(&inv);
     }
 
+    /// F16: the mint paid the invoice and shows its preimage, but calls the payment UNPAID or
+    /// FAILED. `take`: the coins are spent; else still held (PENDING), or, a third of the time,
+    /// let go of (UNSPENT: the mint's own books are wrong, CDK's F16 case).
+    fn prove_melt(&mut self, mint: &'static str, q: &str, take: bool) {
+        let st = if self.rng.chance(500) { "UNPAID" } else { "FAILED" };
+        let release = !take && self.rng.chance(333);
+        if take {
+            self.pay_melt(mint, q);
+        } else {
+            let inv = self.mints[mint].melts[q].invoice.clone();
+            self.invoice_paid(&inv);
+        }
+        if release {
+            let m = self.mints.get_mut(mint).unwrap();
+            let ys = m.melts[q].ys.clone();
+            for y in ys {
+                m.pending.remove(&y);
+            }
+        }
+        let m = self.mints.get_mut(mint).unwrap();
+        let mt = m.melts.get_mut(q).unwrap();
+        mt.state = st.into();
+        mt.preimage = Some(format!("{:064x}", mt.amount));
+        let inv = mt.invoice.clone();
+        self.proven_invoices.insert(inv);
+    }
+
     fn fail_melt(&mut self, mint: &'static str, q: &str) {
         let m = self.mints.get_mut(mint).unwrap();
         let mt = m.melts.get_mut(q).unwrap();
+        if mt.preimage.is_some() {
+            // Proven paid: never failed afterwards.
+            return;
+        }
         for y in &mt.ys {
             m.pending.remove(y);
         }
@@ -228,9 +283,16 @@ impl World {
             let nuts = if base == NO9 { json!({ "7": { "supported": true }, "12": { "supported": true } }) } else { json!({ "7": { "supported": true }, "9": { "supported": true }, "12": { "supported": true } }) };
             return okj(json!({ "name": base, "nuts": nuts }));
         }
+        if (method, path) == ("GET", "/v1/keysets") && base == COLL {
+            let id = colliding(&self.mints[M1].kss[0].id);
+            return okj(json!({ "keysets": [{ "id": id, "unit": "sat", "active": true, "input_fee_ppk": 0 }] }));
+        }
         if (method, path) == ("GET", "/v1/keysets") {
             let m = &self.mints[src];
             return okj(json!({ "keysets": m.kss.iter().map(|k| json!({ "id": k.id, "unit": "sat", "active": k.active, "input_fee_ppk": 0 })).collect::<Vec<_>>() }));
+        }
+        if method == "GET" && path.starts_with("/v1/keys") && base == COLL {
+            return (404, b"unknown keyset".to_vec());
         }
         if method == "GET" && path.starts_with("/v1/keys") {
             let m = &self.mints[src];
@@ -241,12 +303,14 @@ impl World {
             }
             return okj(json!({ "keysets": v }));
         }
-        if base == COPY || base == NO9 {
+        if base == COPY || base == NO9 || base == COLL {
             return (404, b"not here".to_vec());
         }
         let quote_id = self.id("q");
         let melt_id = self.id("m");
         let outcome = self.rng.below(10);
+        let lie_pending = self.faults && path == "/v1/checkstate" && self.rng.chance(30 * self.heat);
+        let (mut told, mut untold): (Vec<String>, Vec<String>) = (vec![], vec![]);
         let m = self.mints.get_mut(base).unwrap();
         let outs = |b: &Value| -> Vec<BlindedMessage> { serde_json::from_value(b["outputs"].clone()).unwrap_or_default() };
         let reuse = |m: &Mt, outs: &[BlindedMessage], key: &str| -> Option<String> {
@@ -359,7 +423,14 @@ impl World {
                     .iter()
                     .map(|y| {
                         let y = y.as_str().unwrap_or_default();
-                        let st = if m.spent.contains(y) { "SPENT" } else if m.pending.contains(y) { "PENDING" } else { "UNSPENT" };
+                        let mut st = if m.spent.contains(y) { "SPENT" } else if m.pending.contains(y) { "PENDING" } else { "UNSPENT" };
+                        // Another request holds the coin for a moment (A8).
+                        if st == "UNSPENT" && lie_pending {
+                            st = "PENDING";
+                            told.push(y.to_string());
+                        } else if st != "PENDING" {
+                            untold.push(y.to_string());
+                        }
                         json!({ "Y": y, "state": st, "witness": null })
                     })
                     .collect();
@@ -369,7 +440,7 @@ impl World {
                 let inv = b["request"].as_str().unwrap_or_default().to_string();
                 match amount_of(&inv) {
                     Some(a) if a > 0 => {
-                        m.melts.insert(melt_id.clone(), Melt { amount: a, invoice: inv.clone(), state: "UNPAID".into(), ys: vec![], sum_in: 0, outs: vec![], change: vec![] });
+                        m.melts.insert(melt_id.clone(), Melt { amount: a, invoice: inv.clone(), state: "UNPAID".into(), ys: vec![], sum_in: 0, outs: vec![], change: vec![], preimage: None });
                         okj(json!({ "quote": melt_id, "amount": a, "fee_reserve": 2, "state": "UNPAID", "expiry": null, "request": inv, "unit": "sat" }))
                     }
                     _ => bad("Invalid invoice", 20000),
@@ -378,7 +449,7 @@ impl World {
             ("GET", p) if p.starts_with("/v1/melt/quote/bolt11/") => {
                 let q = p.rsplit('/').next().unwrap();
                 match m.melts.get(q) {
-                    Some(mt) => okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change })),
+                    Some(mt) => okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": mt.preimage })),
                     None => bad("Unknown quote", 20007),
                 }
             }
@@ -391,6 +462,7 @@ impl World {
                 match m.melts.get(&q).map(|mt| (mt.state.clone(), mt.amount)) {
                     None => bad("Unknown quote", 20007),
                     Some((st, _)) if st == "PAID" => bad("Quote already paid", 20006),
+                    Some(_) if m.melts[&q].preimage.is_some() => bad("Quote already paid", 20006),
                     Some((st, _)) if st == "PENDING" => bad("Quote is pending", 20005),
                     Some((_, a)) => {
                         if let Some(e) = inputs_check(m, &ins).or_else(|| outputs_check(m, &os)) {
@@ -416,6 +488,12 @@ impl World {
             }
             other => panic!("unexpected request {other:?}"),
         };
+        if who == "a" {
+            for y in untold {
+                self.told_pending.remove(&y);
+            }
+            self.told_pending.extend(told);
+        }
         if let Some(v) = reused {
             if who == "a" && !self.second {
                 self.violations.push(format!("C1 counter reuse: {v}"));
@@ -427,17 +505,35 @@ impl World {
         // A melt that went through: paid now, under way, or failed.
         let q = b["quote"].as_str().unwrap_or_default().to_string();
         match outcome {
-            0..=6 => self.pay_melt(base, &q),
+            0..=5 => self.pay_melt(base, &q),
+            6 => {
+                let take = self.rng.chance(500);
+                self.prove_melt(base, &q, take)
+            }
             7..=8 => {}
             _ => self.fail_melt(base, &q),
         }
         let mt = &self.mints[base].melts[&q];
-        okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change }))
+        okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": mt.preimage }))
     }
 
     /// A hostile mint's answer: forged, stripped, extra or garbled.
     fn hostile(&mut self, path: &str, out: Vec<u8>) -> Vec<u8> {
         let Ok(mut v) = serde_json::from_slice::<Value>(&out) else { return out };
+        if path == "/v1/checkstate" {
+            // Partial, empty, or garbled: decides nothing (never a lie about SPENT/UNSPENT,
+            // which no wallet can tell from the truth).
+            match self.rng.below(3) {
+                0 => {
+                    if let Some(a) = v["states"].as_array_mut() {
+                        a.pop();
+                    }
+                }
+                1 => v["states"] = json!([]),
+                _ => return b"{\"oops\":".to_vec(),
+            }
+            return v.to_string().into_bytes();
+        }
         let field = if v["signatures"].is_array() { "signatures" } else if v["change"].as_array().is_some_and(|a| !a.is_empty()) { "change" } else { "" };
         match (self.rng.below(4), field) {
             (_, "") if path.starts_with("/v1/keys") => {
@@ -469,6 +565,14 @@ impl World {
     }
 }
 
+/// Melts under way at the mint: PENDING, or proven paid (F16) with the coins still held.
+fn open_melts(wd: &World) -> Vec<(&'static str, String)> {
+    [M1, M2]
+        .into_iter()
+        .flat_map(|m| wd.mints[m].melts.iter().filter(|(_, x)| x.state == "PENDING" || (x.preimage.is_some() && x.state != "PAID" && x.ys.iter().any(|y| wd.mints[m].pending.contains(y)))).map(move |(q, _)| (m, q.clone())).collect::<Vec<_>>())
+        .collect()
+}
+
 struct Net {
     w: Arc<Mutex<World>>,
     who: &'static str,
@@ -480,13 +584,19 @@ impl Http for Net {
         if w.crashed.contains(self.who) {
             return Err("the wallet is down".into());
         }
-        let base = [M1, M2, COPY, NO9].into_iter().find(|b| url.starts_with(b)).unwrap_or_else(|| panic!("unknown mint {url}"));
+        let base = [M1, M2, COPY, NO9, COLL].into_iter().find(|b| url.starts_with(b)).unwrap_or_else(|| panic!("unknown mint {url}"));
         let path = &url[base.len()..];
         let b: Value = body.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
         let (faults, heat) = (w.faults, w.heat);
-        // The request never arrives.
+        // The request never arrives, maybe because the wallet crashed right after writing
+        // down what it was about to ask (the other side of the persist/await boundary).
         if faults && w.rng.chance(40 * heat) {
             w.stats[0] += 1;
+            if method == "POST" && w.rng.chance(200) {
+                w.stats[2] += 1;
+                w.crashed.insert(self.who);
+                return Err("the wallet is down".into());
+            }
             return match w.rng.below(3) {
                 0 => Err("timed out".into()),
                 1 => Ok((503, b"service unavailable".to_vec())),
@@ -503,7 +613,7 @@ impl Http for Net {
             }
             return Err("connection reset".into());
         }
-        let hostile = ["/v1/swap", "/v1/mint/bolt11", "/v1/melt/bolt11", "/v1/restore", "/v1/keys", "/v1/melt/quote/bolt11/"].iter().any(|p| path.starts_with(p));
+        let hostile = ["/v1/swap", "/v1/mint/bolt11", "/v1/melt/bolt11", "/v1/restore", "/v1/keys", "/v1/melt/quote/bolt11/", "/v1/checkstate"].iter().any(|p| path.starts_with(p));
         if faults && st == 200 && hostile && w.rng.chance(25 * heat) {
             w.stats[3] += 1;
             return Ok((st, w.hostile(path, out)));
@@ -546,6 +656,9 @@ struct Run {
     verbose: bool,
     /// Permille: how often a step that may bring a second device (or an old copy) does.
     two: u64,
+    /// The coins in the balance before the current step (A8: a coin answered PENDING is never
+    /// newly credited).
+    before: HashSet<String>,
 }
 
 fn proofs_of(token: &str, wd: &World) -> Vec<Proof> {
@@ -563,7 +676,7 @@ impl Run {
         for m in [M1, M2] {
             mints.insert(m, Mt { kss: vec![keyset(seed, m, 0)], ..Default::default() });
         }
-        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3 }));
+        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3, told_pending: HashSet::new(), proven_invoices: HashSet::new() }));
         let dir = tempfile::tempdir().unwrap();
         let a = Dev::open(dir.path().join("a.json"), Arc::new(Net { w: world.clone(), who: "a" }));
         let ent = sha2::Sha256::digest(format!("phrase/{seed}").as_bytes());
@@ -571,9 +684,9 @@ impl Run {
         let _ = a.w.restore_from_phrase(&words, &[M1.to_string()], true);
         a.w.add_mint(M1, Route::Tor).unwrap();
         let (op, _) = a.w.prepare_mint(M1, "bolt11", "sat", 500, USER).unwrap();
-        Run { world: world.clone(), rng: Rng(0), a, b: None, words: String::new(), dir: tempfile::tempdir().unwrap(), sent: vec![], spent: vec![], grant: None, log: vec![], verbose, two }.topup(&op, true);
+        Run { world: world.clone(), rng: Rng(0), a, b: None, words: String::new(), dir: tempfile::tempdir().unwrap(), sent: vec![], spent: vec![], grant: None, log: vec![], verbose, two, before: HashSet::new() }.topup(&op, true);
         let a = Dev::open(dir.path().join("a.json"), Arc::new(Net { w: world.clone(), who: "a" }));
-        Run { world, rng: Rng(seed), a, b: None, words, dir, sent: vec![], spent: vec![], grant: None, log: vec![], verbose, two }
+        Run { world, rng: Rng(seed), a, b: None, words, dir, sent: vec![], spent: vec![], grant: None, log: vec![], verbose, two, before: HashSet::new() }
     }
 
     fn note(&mut self, s: String) {
@@ -633,6 +746,7 @@ impl Run {
     }
 
     fn step(&mut self) {
+        self.before = self.a.w.read(|s| s.mints.values().flat_map(|e| e.proofs.iter().filter_map(|p| p.y().ok()).map(|y| y.to_hex())).collect());
         let mint = self.mint_of();
         let r = self.rng.below(100);
         let amt = 1 + self.rng.below(if r < 50 { 64 } else { 300 });
@@ -783,12 +897,16 @@ impl Run {
             73..=75 => {
                 // The mint decides about payments under way.
                 let mut wd = self.world.lock().unwrap();
-                let todo: Vec<(&'static str, String)> = [M1, M2].into_iter().flat_map(|m| wd.mints[m].melts.iter().filter(|(_, x)| x.state == "PENDING").map(move |(q, _)| (m, q.clone())).collect::<Vec<_>>()).collect();
+                let todo = open_melts(&wd);
                 let mut n = 0;
                 for (m, q) in todo {
-                    match wd.rng.below(3) {
+                    match wd.rng.below(4) {
                         0 => wd.pay_melt(m, &q),
                         1 => wd.fail_melt(m, &q),
+                        2 => {
+                            let take = wd.rng.chance(500);
+                            wd.prove_melt(m, &q, take)
+                        }
                         _ => continue,
                     }
                     n += 1;
@@ -823,7 +941,7 @@ impl Run {
             83..=84 => format!("skip ahead {mint}: {:?}", w.skip_ahead(mint).map(|_| ())),
             85..=86 => format!("remove {mint}: {:?}", w.remove_mint(mint, false)),
             87..=88 => {
-                let m = [M2, COPY, NO9][self.rng.below(3) as usize];
+                let m = [M2, COPY, NO9, COLL][self.rng.below(4) as usize];
                 let r = w.add_mint(m, Route::Tor);
                 if m != M2 && r.is_ok() {
                     self.world.lock().unwrap().violations.push(format!("{m} was added"));
@@ -906,7 +1024,15 @@ impl Run {
                         return Err(format!("A2 double credit: coin {} held twice at {url}", p.secret));
                     }
                 }
+                let proven: HashSet<&String> = mt.melts.values().filter(|x| x.preimage.is_some()).flat_map(|x| x.ys.iter()).collect();
                 for p in &e.proofs {
+                    let y = p.y().unwrap().to_hex();
+                    if proven.contains(&y) {
+                        return Err(format!("F16 a coin of a payment the mint proved paid came back into the balance at {url}"));
+                    }
+                    if wd.told_pending.contains(&y) && !self.before.contains(&y) {
+                        return Err(format!("A8 a coin the mint just answered PENDING was credited at {url}"));
+                    }
                     if !mt.valid(p) {
                         return Err(format!("A3 a coin the mint never signed is in the balance at {url}"));
                     }
@@ -939,9 +1065,14 @@ impl Run {
             // pending again).
             {
                 let mut wd = self.world.lock().unwrap();
-                let todo: Vec<(&'static str, String)> = [M1, M2].into_iter().flat_map(|m| wd.mints[m].melts.iter().filter(|(_, x)| x.state == "PENDING").map(move |(q, _)| (m, q.clone())).collect::<Vec<_>>()).collect();
+                let todo = open_melts(&wd);
                 for (m, q) in todo {
+                    // A proven payment keeps the state the mint gave it (F16); its coins go.
+                    let st = wd.mints[m].melts[&q].state.clone();
                     wd.pay_melt(m, &q);
+                    if wd.mints[m].melts[&q].preimage.is_some() && st != "PENDING" {
+                        wd.mints.get_mut(m).unwrap().melts.get_mut(&q).unwrap().state = st;
+                    }
                 }
             }
             let ids: Vec<String> = self.a.w.read(|s| s.ops.iter().map(|o| o.id.clone()).collect());
@@ -958,6 +1089,8 @@ impl Run {
         for (o, elsewhere) in left {
             let waits = match &o.kind {
                 OpKind::Mint { quote: Some(q), .. } => self.quote_state(&o.mint, q).is_none_or(|st| st == "UNPAID"),
+                // Proven paid while the mint let go of the coins (F16): held, visibly, as CDK does.
+                OpKind::Melt { quote, .. } => self.world.lock().unwrap().mints.get(o.mint.as_str()).and_then(|m| m.melts.get(quote)).is_some_and(|x| x.preimage.is_some() && x.state != "PAID"),
                 _ => false,
             };
             if !waits && !elsewhere {
@@ -969,10 +1102,26 @@ impl Run {
         if held > 0 {
             return Err(format!("R held coins never settled: {held}"));
         }
-        if self.world.lock().unwrap().second {
-            return Ok(());
+        // F16: an invoice a proven melt paid (a move's) is never dropped unissued.
+        {
+            let wd = self.world.lock().unwrap();
+            for m in [M1, M2] {
+                if !self.a.w.read(|s| s.mints.contains_key(m)) {
+                    continue;
+                }
+                for (q, (_, st, req)) in &wd.mints[m].quotes {
+                    let ours = self.a.w.read(|s| s.ops.iter().any(|o| matches!(&o.kind, OpKind::Mint { quote: Some(x), .. } if x == q)));
+                    if st == "PAID" && wd.proven_invoices.contains(req) && !ours {
+                        return Err(format!("F16 a move invoice paid by a proven melt was dropped unissued at {m}"));
+                    }
+                }
+            }
         }
+        let second = self.world.lock().unwrap().second;
         // R1: a fresh device restoring the phrase finds every coin this one holds.
+        // With a second device or a rolled-back file (decision 4: unsupported) the checks hold in
+        // a weaker form: R1 for coins at mints not marked "phrase used elsewhere" that the mint
+        // holds as unspent; A1 for coins the second device doesn't account for either.
         let c = Dev::open(self.dir.path().join("c.json"), Arc::new(Net { w: self.world.clone(), who: "c" }));
         let mints: Vec<String> = self.a.w.read(|s| s.mints.keys().cloned().collect());
         if mints.is_empty() {
@@ -980,15 +1129,42 @@ impl Run {
         }
         c.w.restore_from_phrase(&self.words, &mints, false).map_err(|e| format!("restore failed: {e}"))?;
         let found: HashSet<String> = c.w.read(|s| s.mints.values().flat_map(|e| e.proofs.iter().map(|p| p.secret.to_string())).collect());
-        let missing: Vec<u64> = self.a.w.read(|s| s.mints.values().flat_map(|e| e.proofs.iter()).filter(|p| !found.contains(&p.secret.to_string())).map(|p| u64::from(p.amount)).collect());
+        let unspent = |url: &str, p: &Proof| -> bool {
+            let wd = self.world.lock().unwrap();
+            let y = p.y().unwrap().to_hex();
+            wd.mints.get(url).is_some_and(|m| !m.spent.contains(&y) && !m.pending.contains(&y))
+        };
+        let missing: Vec<u64> = self
+            .a
+            .w
+            .read(|s| s.mints.iter().filter(|(_, e)| !(second && e.elsewhere)).flat_map(|(u, e)| e.proofs.iter().map(move |p| (u.clone(), p.clone()))).collect::<Vec<_>>())
+            .into_iter()
+            .filter(|(u, p)| !found.contains(&p.secret.to_string()) && (!second || unspent(u, p)))
+            .map(|(_, p)| u64::from(p.amount))
+            .collect();
         if !missing.is_empty() {
             return Err(format!("R1 a fresh restore misses coins worth {:?}", missing));
         }
         // A1: nothing of the wallet's own is lost: every unspent coin of the phrase is held, or
         // is out in a token (sent, given to an app, settled without change).
-        let known: HashSet<String> = self.a.w.read(|s| {
-            s.mints.values().flat_map(|e| e.proofs.iter().map(|p| p.secret.to_string()).chain(e.pending.values().flat_map(|p| p.secrets.clone())).chain(e.gone.iter().flat_map(|g| g.secrets.clone()))).collect()
-        });
+        let known_by = |w: &Wallet| -> HashSet<String> {
+            w.read(|s| {
+                s.mints
+                    .values()
+                    .flat_map(|e| e.proofs.iter().chain(e.held.iter()).map(|p| p.secret.to_string()).chain(e.pending.values().flat_map(|p| p.secrets.clone())).chain(e.gone.iter().flat_map(|g| g.secrets.clone())))
+                    .chain(s.ops.iter().flat_map(|o| match &o.kind {
+                        // Coins an operation still holds are accounted for (a proven payment whose
+                        // coins the mint let go of waits with them, F16).
+                        OpKind::Swap { inputs, .. } | OpKind::Melt { inputs, .. } => inputs.iter().map(|p| p.secret.to_string()).collect(),
+                        _ => vec![],
+                    }))
+                    .collect()
+            })
+        };
+        let mut known = known_by(&self.a.w);
+        if let Some(b) = &self.b {
+            known.extend(known_by(&b.w));
+        }
         let lost: Vec<u64> = c.w.read(|s| s.mints.values().flat_map(|e| e.proofs.iter()).filter(|p| !known.contains(&p.secret.to_string())).map(|p| u64::from(p.amount)).collect());
         if !lost.is_empty() {
             return Err(format!("A1 coins of the phrase the wallet lost track of (a restore finds them): {lost:?}"));

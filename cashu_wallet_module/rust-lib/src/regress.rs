@@ -21,6 +21,15 @@ struct MS {
     checkstate_budget: Option<usize>,
     /// checkstate answers with no states at all
     empty_states: bool,
+    /// checkstate answers PENDING for every coin not spent
+    all_pending: bool,
+    /// melt: the invoice's amount, the state answered, a preimage given after the melt call,
+    /// whether the melt takes the coins, whether it was called
+    melt_amount: u64,
+    melt_state: String,
+    melt_preimage: Option<String>,
+    melt_take: bool,
+    melted: bool,
 }
 
 struct Mock {
@@ -130,6 +139,21 @@ impl Http for Mock {
                 }
                 okj(json!({ "signatures": sigs }))
             }
+            ("POST", "/v1/melt/quote/bolt11") => okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": 0, "state": "UNPAID", "expiry": null, "request": b["request"] })),
+            ("GET", "/v1/melt/quote/bolt11/mq1") => {
+                let pre = if s.melted { s.melt_preimage.clone() } else { None };
+                okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": 0, "state": s.melt_state, "payment_preimage": pre }))
+            }
+            ("POST", "/v1/melt/bolt11") => {
+                s.melted = true;
+                if s.melt_take {
+                    let ins: Vec<Proof> = serde_json::from_value(b["inputs"].clone()).unwrap();
+                    for p in &ins {
+                        s.spent.insert(p.y().unwrap().to_hex());
+                    }
+                }
+                okj(json!({ "quote": "mq1", "state": s.melt_state, "payment_preimage": s.melt_preimage, "change": [] }))
+            }
             ("POST", "/v1/restore") => {
                 if s.fail_restore > 0 {
                     s.fail_restore -= 1;
@@ -160,7 +184,7 @@ impl Http for Mock {
                     .iter()
                     .map(|y| {
                         let sp = s.spent.contains(y.as_str().unwrap());
-                        json!({ "Y": y, "state": if sp { "SPENT" } else { "UNSPENT" }, "witness": null })
+                        json!({ "Y": y, "state": if sp { "SPENT" } else if s.all_pending { "PENDING" } else { "UNSPENT" }, "witness": null })
                     })
                     .collect();
                 okj(json!({ "states": st }))
@@ -774,8 +798,18 @@ fn a_mint_with_a_paid_top_up_is_not_removed() {
     assert!(w.remove_mint(URL, false).is_err());
     assert!(w.remove_mint(URL, true).is_err(), "forced");
     assert_eq!(w.read(|s| s.ops.len()), 1);
-    // Unpaid: the mint may go.
+    // Unpaid but not over yet: it may still be paid, so the mint stays (0.2.7 audit, H2).
     m.s.lock().unwrap().quotes.get_mut(&q).unwrap().1 = "UNPAID".into();
+    assert!(w.remove_mint(URL, false).is_err());
+    // Unpaid and over: the mint may go.
+    w.change(|s| {
+        if let OpKind::Mint { expiry, due, .. } = &mut s.ops[0].kind {
+            *expiry = Some(1);
+            *due = Some(1);
+        }
+        Ok(())
+    })
+    .unwrap();
     w.remove_mint(URL, false).unwrap();
     assert!(w.read(|s| s.mints.is_empty() && s.ops.is_empty()));
 }
@@ -1311,6 +1345,14 @@ mod round4 {
         let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
         w.mint_invoice(&op).unwrap();
         h.stateless_quotes.store(true, Ordering::SeqCst);
+        assert!(w.remove_mint(URL, false).is_err());
+        // Not over yet: kept even forced (0.2.7 audit, H2).
+        assert!(w.remove_mint(URL, true).is_err());
+        w.change(|s| {
+            s.ops[0].created_at = 0;
+            Ok(())
+        })
+        .unwrap();
         assert!(w.remove_mint(URL, false).is_err());
         w.remove_mint(URL, true).unwrap();
         assert!(w.read(|s| s.mints.is_empty() && s.ops.is_empty()));
@@ -2065,4 +2107,137 @@ fn a_token_with_a_bad_dleq_is_refused() {
     let e = w.receive(&t, USER, false, "receive", None, None).unwrap_err();
     assert!(e.contains("doesn't prove the mint's key"), "{e}");
     assert_eq!(m.swaps.load(Ordering::SeqCst), swaps);
+}
+
+// ---- 0.2.7 audit (docs/INVARIANTS.md, 0.2.8) ----
+
+/// H1 / F16: a mint that shows a preimage but calls the melt UNPAID was paid: the coins never
+/// come back (they would be spent twice: once for the invoice, once again by the wallet).
+#[test]
+fn a_melt_with_a_preimage_is_never_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_state = "UNPAID".into();
+        s.melt_preimage = Some("00".repeat(32));
+        s.melt_take = false;
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1audit", 100, None).unwrap();
+    let before = bal(&w);
+    assert!(before < 64);
+    let e = w.run(&op).unwrap_err();
+    assert!(e.contains("proof that the invoice was paid"), "{e}");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "the payment was dropped");
+    assert_eq!(bal(&w), before, "coins of a proven payment came back");
+    // The mint takes the coins and says FAILED, with the preimage: finished as paid.
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_state = "FAILED".into();
+        let ys: Vec<String> = w.read(|st| st.ops.iter().find(|o| o.id == op).map(|o| if let OpKind::Melt { inputs, .. } = &o.kind { inputs.iter().map(|p| p.y().unwrap().to_hex()).collect() } else { vec![] }).unwrap());
+        s.spent.extend(ys);
+    }
+    let r = w.run(&op).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    assert_eq!(bal(&w), before);
+}
+
+/// H2: `amount_paid` above 0 is never "unpaid", whatever the state says.
+#[test]
+fn a_quote_with_something_paid_is_never_unpaid() {
+    assert!(!crate::mint::quote_unpaid(&json!({ "state": "UNPAID", "amount_paid": 5 })));
+    assert!(!crate::mint::quote_nothing_paid(&json!({ "state": "UNPAID", "amount_paid": 5 })));
+    assert!(crate::mint::quote_unpaid(&json!({ "state": "UNPAID", "amount_paid": 0 })));
+}
+
+/// H2 / M2: an invoice not yet over stays with its mint, even forced: it may still be paid.
+#[test]
+fn a_live_unpaid_invoice_keeps_its_mint_even_forced() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+    w.mint_invoice(&op).unwrap();
+    assert!(w.remove_mint(URL, true).is_err(), "a live invoice was dropped");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)));
+}
+
+/// H3: coins found again for an operation (NUT-09) that the mint holds as PENDING are not
+/// credited; the operation waits until the mint says where they stand.
+#[test]
+fn restored_pending_outputs_are_not_credited() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 64);
+    let t = a.send(URL, "sat", 64).unwrap()["token"].as_str().unwrap().to_string();
+    let b = wallet(&d, "b.json", &m);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.lose_swap_answer = true;
+        s.fail_restore = 1;
+    }
+    let op = b.receive(&t, USER, false, "receive", None, None).unwrap();
+    assert!(b.run(&op).is_err());
+    {
+        let mut s = m.s.lock().unwrap();
+        s.lose_swap_answer = false;
+        s.all_pending = true;
+    }
+    let e = b.run(&op).unwrap_err();
+    assert!(e.contains("held at the mint"), "{e}");
+    assert_eq!(bal(&b), 0, "pending coins were credited");
+    assert!(b.read(|s| s.ops.iter().any(|o| o.id == op)));
+    m.s.lock().unwrap().all_pending = false;
+    assert_eq!(b.run(&op).unwrap()["state"], "done");
+    assert_eq!(bal(&b), 64);
+}
+
+/// M1: "Token is pending" and "Quote is pending" settle nothing.
+#[test]
+fn pending_refusals_are_not_definitive() {
+    assert!(!definitive("the mint refused (400): Token is pending (code 11005)"));
+    assert!(!definitive("the mint refused (400): Quote is pending (code 20005)"));
+    assert!(definitive("the mint refused (400): Transaction unbalanced (code 11002)"));
+}
+
+/// R4 / guarantee 2: a restore sets the counter to max(current, last signed + 1); given-back
+/// counters below it stay in the pool and never step it back.
+#[test]
+fn a_restore_never_steps_the_counter_back() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 8);
+    let signed = counter(&w, &m);
+    // Counters handed out above the signed ones and finished without the mint signing them.
+    let a = w.outputs(m.id, &[1, 1, 1, 1], false).unwrap();
+    let _held = w.outputs(m.id, &[1], false).unwrap();
+    w.change(|s| {
+        Wallet::give_back(s, &a);
+        Ok(())
+    })
+    .unwrap();
+    let before = counter(&w, &m);
+    assert_eq!(before, signed + 5);
+    w.rescan_locked(URL).unwrap();
+    assert_eq!(counter(&w, &m), before, "the restore stepped the counter back");
+}
+
+/// K7 history: a keyset colliding with one of a mint since removed is still refused.
+#[test]
+fn a_collision_with_a_removed_mints_keyset_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    w.remove_mint(URL, false).unwrap();
+    let b = m.id.to_bytes();
+    let v = u64::from_be_bytes(b[..8].try_into().unwrap()) + 0x7FFF_FFFF;
+    let id2 = Id::from_str(&hex::encode(v.to_be_bytes())).unwrap();
+    let ks: KeySetInfo = serde_json::from_value(json!({ "id": id2, "unit": "sat", "active": true, "input_fee_ppk": 0 })).unwrap();
+    let e = w.read(|s| Wallet::no_collision(s, "https://other.test", &[ks])).unwrap_err();
+    assert!(e.contains("same coin secrets"), "{e}");
 }
