@@ -38,7 +38,8 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     /// Adds a mint (or changes its route: `tor` or `direct`) and loads its keysets. The user
     /// only. A job.
     fn add_mint(&self, url: String, route: String) -> String;
-    /// Forgets a mint; refused while it holds coins unless `force`. The user only.
+    /// Forgets a mint; refused while it holds coins unless `force`, and while an operation or a
+    /// possibly paid invoice there isn't finished. The user only. A job.
     fn remove_mint(&self, url: String, force: bool) -> String;
     /// Takes in a Cashu token (swapped for fresh coins). Any module; an app only at a mint the
     /// wallet already uses. A job: `{ amount }`.
@@ -307,7 +308,12 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     }
 
     fn remove_mint(&self, url: String, force: bool) -> String {
-        self.user(|w| w.remove_mint(&url, force).map(|_| json!({})))
+        // A job: it asks the mint whether its invoices were paid, and a call to tor_module from
+        // this (the dispatching) thread would wait on itself.
+        self.user(|w| {
+            let w = w.clone();
+            Ok(self.job_start(USER, move || w.remove_mint(&url, force).map(|_| json!({})))?)
+        })
     }
 
     fn receive(&self, token: String) -> String {

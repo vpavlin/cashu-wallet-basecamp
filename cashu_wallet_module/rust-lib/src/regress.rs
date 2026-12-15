@@ -32,8 +32,10 @@ struct Mock {
     checkstates: AtomicUsize,
 }
 
-fn bad(d: &str) -> Result<(u16, Vec<u8>), String> {
-    Ok((400, json!({ "detail": d, "code": 10000 }).to_string().into_bytes()))
+/// A refusal as CDK 0.18.8 words it (round 3, #1: the mock used to say "already signed", which
+/// no real mint says).
+fn bad(d: &str, code: u64) -> Result<(u16, Vec<u8>), String> {
+    Ok((400, json!({ "detail": d, "code": code }).to_string().into_bytes()))
 }
 fn okj(v: Value) -> Result<(u16, Vec<u8>), String> {
     Ok((200, v.to_string().into_bytes()))
@@ -90,10 +92,11 @@ impl Http for Mock {
                 let outs: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
                 let (_, st) = s.quotes[&q].clone();
                 if st != "PAID" {
-                    return bad("quote not paid");
+                    return bad("Quote not paid", 20001);
                 }
                 if outs.iter().any(|o| s.signed.contains_key(&o.blinded_secret.to_hex())) {
-                    return bad("Blinded Message is already signed");
+                    // What CDK answers a mint with outputs it signed before.
+                    return bad("Invoice already paid or pending", 20006);
                 }
                 let sigs = self.sign(&mut s, &outs)?;
                 s.quotes.get_mut(&q).unwrap().1 = "ISSUED".into();
@@ -104,19 +107,19 @@ impl Http for Mock {
                 let ins: Vec<Proof> = serde_json::from_value(b["inputs"].clone()).unwrap();
                 let outs: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
                 for p in &ins {
-                    let k = &self.ks[&u64::from(p.amount)];
+                    let Some(k) = self.ks.get(&u64::from(p.amount)) else { return bad("Token not verified", 10003) };
                     if verify_message(k, p.c, &p.secret.to_bytes()).is_err() {
-                        return bad("could not verify proof");
+                        return bad("Token not verified", 10003);
                     }
                     if s.spent.contains(&p.y().unwrap().to_hex()) {
-                        return bad("Token already spent");
+                        return bad("Token already spent", 11001);
                     }
                 }
                 if outs.iter().any(|o| s.signed.contains_key(&o.blinded_secret.to_hex())) {
-                    return bad("Blinded Message is already signed");
+                    return bad("Duplicate outputs", 11008);
                 }
                 if sum(&ins) != outs.iter().map(|o| u64::from(o.amount)).sum::<u64>() {
-                    return bad("unbalanced");
+                    return bad("Transaction unbalanced", 11002);
                 }
                 for p in &ins {
                     s.spent.insert(p.y().unwrap().to_hex());
@@ -581,4 +584,229 @@ fn no_outputs_while_a_keyset_is_looked_up() {
     let w = wallet(&d, "w.json", &m);
     w.s.lock().unwrap().scanning.insert(m.id.to_string());
     assert_eq!(w.outputs(m.id, &[1], false).unwrap_err(), LOOKING_UP);
+}
+
+// ---- round 3 (review of 0.2.2) ----
+
+/// Moves a wallet's counter back, as if the phrase had been used past it elsewhere.
+fn set_counter(w: &Wallet, m: &Arc<Mock>, c: u32) {
+    w.change(|s| {
+        s.counters.insert(m.id.to_string(), c);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// #1 (probe p3): a good token whose outputs collide with counters the mint signed before
+/// ("Duplicate outputs", 11008) is received past them, not dropped; the counters aren't given back.
+#[test]
+fn a_good_token_is_never_dropped_for_signed_outputs() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 1000);
+    let other = wallet(&d, "o.json", &m);
+    mint(&other, &m, 200);
+    let t = other.send(URL, "sat", 77).unwrap()["token"].as_str().unwrap().to_string();
+    let signed = counter(&w, &m);
+    set_counter(&w, &m, signed - 20);
+    let op = w.receive(&t, USER, false, "receive", None, None).unwrap();
+    let r = w.run(&op).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    assert_eq!(bal(&w), 1077);
+    assert!(counter(&w, &m) >= signed, "the counter stayed behind signed ones: {}", counter(&w, &m));
+    assert!(w.read(|s| s.spare.values().all(|x| x.iter().all(|c| *c >= signed))), "a signed counter is in the pool");
+}
+
+/// #1: a refused request gives counters back only for outputs the mint says it never signed:
+/// asked with /v1/restore, and nothing comes back when it can't be asked.
+#[test]
+fn counters_come_back_only_when_the_mint_says_unsigned() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 8);
+    let c0 = counter(&w, &m);
+    // The restore check fails: the forged token's operation is kept, nothing given back.
+    m.s.lock().unwrap().fail_restore = 1;
+    let op = w.receive(&forged(&m, 1, 1), USER, false, "receive", None, None).unwrap();
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "dropped without knowing");
+    assert_eq!(counter(&w, &m), c0 + 1);
+    // Asked again: the mint says unsigned, so the token goes and its counter comes back.
+    assert!(w.run(&op).unwrap_err().contains("nothing was received"));
+    assert!(w.read(|s| s.ops.is_empty()));
+    assert_eq!(counter(&w, &m), c0);
+}
+
+/// #2: given-back counters are used first, lowest first.
+#[test]
+fn given_back_counters_are_used_lowest_first() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let a = w.outputs(m.id, &[1, 1], false).unwrap();
+    let _held = w.outputs(m.id, &[1, 1, 1], false).unwrap();
+    w.change(|s| {
+        Wallet::give_back(s, &a);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counter(&w, &m), 5);
+    let n = w.outputs(m.id, &[1, 1, 1], false).unwrap();
+    let got: Vec<u32> = n.iter().map(|o| o.counter.unwrap()).collect();
+    assert_eq!(got, vec![0, 1, 5]);
+    assert!(w.read(|s| s.spare.is_empty()));
+}
+
+/// #2: counters at stake per keyset stay below what a restore looks past; apps get a part.
+#[test]
+fn counters_at_stake_are_capped_below_the_restore_gap() {
+    assert!(MAX_UNSETTLED < (RESTORE_BATCH * RESTORE_GAP_BATCHES) as usize);
+    assert!(MAX_UNSETTLED_APPS + 64 + SPLIT_MOST + 7 + 64 <= MAX_UNSETTLED, "the user's largest send must fit");
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let k = m.id;
+    // Apps: up to MAX_UNSETTLED_APPS in operations under way, then busy.
+    w.change(|s| {
+        let o = Wallet::make_outputs(s, k, &vec![1; MAX_UNSETTLED_APPS], false, "app")?;
+        s.ops.push(Op { id: "a".into(), mint: URL.into(), unit: "sat".into(), amount: 0, outputs: o, kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: "app".into(), grant: None, created_at: 0, error: None });
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(w.change(|s| Wallet::make_outputs(s, k, &[1], false, "app")).unwrap_err(), BUSY_COUNTERS);
+    // The user still has room for its largest operation, then is busy too.
+    let user = w.change(|s| {
+        let o = Wallet::make_outputs(s, k, &vec![1; MAX_UNSETTLED - MAX_UNSETTLED_APPS], false, USER)?;
+        s.ops.push(Op { id: "u".into(), mint: URL.into(), unit: "sat".into(), amount: 0, outputs: o, kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: USER.into(), grant: None, created_at: 0, error: None });
+        Ok(())
+    });
+    assert!(user.is_ok(), "{user:?}");
+    assert_eq!(w.change(|s| Wallet::make_outputs(s, k, &[1], false, USER)).unwrap_err(), BUSY_COUNTERS);
+}
+
+/// #2 (probe p2): two apps hand in forged tokens at once and the user tops up; whatever got in,
+/// a restore of the phrase finds every coin.
+#[test]
+fn concurrent_refusals_leave_no_gap_a_restore_cannot_cross() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 100);
+    // Forged tokens that make 24 outputs each (amount 2^24 - 1).
+    let big = |i: usize| {
+        let ps: Vec<Proof> = (0..24).map(|b| serde_json::from_value(json!({ "amount": 1u64 << b, "id": m.id, "secret": format!("f{i}-{b}"), "C": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" })).unwrap()).collect();
+        encode(URL, "sat", &ps).unwrap()
+    };
+    let mut ops = vec![];
+    let mut busy = 0;
+    for i in 0..10 {
+        let app = if i < 5 { "app1" } else { "app2" };
+        match w.receive(&big(i), app, false, "receive", None, None) {
+            Ok(op) => ops.push(op),
+            Err(e) => {
+                assert!(e.starts_with("busy"), "{e}");
+                busy += 1;
+            }
+        }
+    }
+    let k = m.id.to_string();
+    assert!(w.read(|s| Wallet::unsettled(s, &k)) <= MAX_UNSETTLED_APPS);
+    mint(&w, &m, 64);
+    for op in &ops {
+        assert!(w.run(op).is_err());
+    }
+    assert!(busy > 0 || ops.len() * 24 <= MAX_UNSETTLED_APPS);
+    assert_eq!(bal(&w), 164);
+    let r = wallet(&d, "r.json", &m);
+    let out = r.restore_from_phrase(&words(&w), &[URL.into()], false).unwrap();
+    assert_eq!(bal(&r), 164, "{out}");
+}
+
+/// #2: an app's tokens under way count against its refusal budget.
+#[test]
+fn an_apps_tokens_under_way_count_against_its_refusals() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    for i in 0..MAX_REFUSED {
+        w.receive(&forged(&m, i, 8), "app", false, "receive", None, None).unwrap();
+    }
+    assert!(w.receive(&forged(&m, 99, 8), "app", false, "receive", None, None).unwrap_err().starts_with("busy"));
+    // Another app, and the user, are not held up by it.
+    w.receive(&forged(&m, 100, 8), "other", false, "receive", None, None).unwrap();
+    w.receive(&forged(&m, 101, 8), USER, false, "receive", None, None).unwrap();
+}
+
+/// #3 (probe p5): a top-up whose invoice may have been paid keeps its mint; an unpaid one doesn't.
+#[test]
+fn a_mint_with_a_paid_top_up_is_not_removed() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 100, USER).unwrap();
+    w.mint_invoice(&op).unwrap();
+    let q = w.read(|s| match &s.ops[0].kind {
+        OpKind::Mint { quote, .. } => quote.clone().unwrap(),
+        _ => unreachable!(),
+    });
+    // Paid at the mint; the wallet hasn't claimed it yet.
+    m.s.lock().unwrap().quotes.get_mut(&q).unwrap().1 = "PAID".into();
+    assert!(w.remove_mint(URL, false).is_err());
+    assert!(w.remove_mint(URL, true).is_err(), "forced");
+    assert_eq!(w.read(|s| s.ops.len()), 1);
+    // Unpaid: the mint may go.
+    m.s.lock().unwrap().quotes.get_mut(&q).unwrap().1 = "UNPAID".into();
+    w.remove_mint(URL, false).unwrap();
+    assert!(w.read(|s| s.mints.is_empty() && s.ops.is_empty()));
+}
+
+/// #4: a lookup takes given-back counters the mint signed out of the pool.
+#[test]
+fn a_lookup_drops_signed_counters_from_the_pool() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 8);
+    let c = counter(&w, &m);
+    // A counter wrongly given back: the mint signed it.
+    w.change(|s| {
+        s.spare.entry(m.id.to_string()).or_default().insert(0);
+        Ok(())
+    })
+    .unwrap();
+    w.rescan_locked(URL).unwrap();
+    assert!(w.read(|s| s.spare.get(&m.id.to_string()).is_none_or(|x| !x.contains(&0))));
+    assert_eq!(counter(&w, &m), c);
+}
+
+/// #5: a lookup for a phrase the wallet no longer has writes nothing down.
+#[test]
+fn a_lookup_for_a_replaced_phrase_writes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 64);
+    let w = wallet(&d, "w.json", &m);
+    let old = a.read(|s| s.seed.as_ref().unwrap().bytes().unwrap());
+    let before = w.read(|s| (s.counters.clone(), s.scanned.clone(), s.scan_floor.clone()));
+    assert_eq!(w.restore_mint(URL, &old).unwrap_err(), PHRASE_CHANGED);
+    assert_eq!(w.read(|s| (s.counters.clone(), s.scanned.clone(), s.scan_floor.clone())), before);
+    assert_eq!(bal(&w), 0);
+}
+
+/// #6: an operation that can't be written down reserves no counters.
+#[test]
+fn a_refused_operation_reserves_no_counters() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    let c = counter(&w, &m);
+    let gone: Proof = serde_json::from_value(json!({ "amount": 8, "id": m.id, "secret": "not-in-the-wallet", "C": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" })).unwrap();
+    let op = Op { id: random_id(), mint: URL.into(), unit: "sat".into(), amount: 8, outputs: vec![], kind: OpKind::Swap { inputs: vec![gone.clone()], purpose: "send".into(), settles: None }, app: USER.into(), grant: None, created_at: 0, error: None };
+    let id = m.id;
+    assert!(w.add_op_with(op, &[gone], |s| Wallet::make_outputs(s, id, &[8], false, USER)).is_err());
+    assert_eq!(counter(&w, &m), c);
 }

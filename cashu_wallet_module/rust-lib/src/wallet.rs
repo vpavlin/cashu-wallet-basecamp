@@ -521,11 +521,14 @@ fn refused(err: &str) -> bool {
     err.starts_with("the mint refused (4") && !err.starts_with("the mint refused (429)") && !err.starts_with("the mint refused (408)")
 }
 
-/// The mint has signed these outputs before (NUT error 10002): their counters were used by the
-/// phrase already.
+/// The mint says it has signed these outputs before: NUT error 10002, or CDK's "Duplicate
+/// outputs" (11008). Only a hint for messages and the NUT-20 fallback: whether outputs were
+/// signed is always asked of the mint itself (NUT-09, `signed_now`), never read from an error's
+/// text (round 3, #1). CDK answers a mint or melt with signed outputs with "Invoice already paid
+/// or pending" (20006), which says nothing about outputs at all.
 fn already_signed(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    refused(err) && (e.contains("already signed") || e.contains("code 10002"))
+    refused(err) && (e.contains("already signed") || e.contains("duplicate outputs") || e.contains("code 10002") || e.contains("code 11008"))
 }
 
 /// A restore is running; the wallet makes no new coins meanwhile (S5).
@@ -544,6 +547,21 @@ pub const REFUSED_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 /// The mint answered, and has no signatures for an operation's outputs.
 const NO_SIGS: &str = "the mint has no signatures for this operation";
+
+/// Counters that may end up unused below a signed one: those of outputs in unfinished
+/// operations plus those given back and not used again yet, per keyset. Kept below
+/// `MAX_UNSETTLED`, which is below what a restore looks past (`RESTORE_BATCH *
+/// RESTORE_GAP_BATCHES`), so however many operations fail at once, the coins made after them
+/// stay within a restore's reach (round 3, #2). Counters lost for good (a give-back that
+/// couldn't be checked with the mint) are rare and not counted.
+pub const MAX_UNSETTLED: usize = 400;
+/// The part of `MAX_UNSETTLED` operations of apps may take, so an app can't keep the user from
+/// making coins: what is left always fits the user's largest operation (a send: 64 + 170).
+pub const MAX_UNSETTLED_APPS: usize = 160;
+/// Too many counters under way at this mint.
+pub const BUSY_COUNTERS: &str = "busy: too many wallet operations are under way at this mint; try again shortly";
+/// The phrase changed while it was being looked up at a mint.
+const PHRASE_CHANGED: &str = "the wallet's recovery phrase changed during the lookup; nothing of it was kept";
 
 pub type Notify = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -714,22 +732,68 @@ impl Wallet {
         Ok(json!({ "mint": url, "name": name, "units": self.units(&url) }))
     }
 
-    /// Forgets a mint. Refused while it still holds coins, unless `force`.
+    /// Forgets a mint. Refused while it still holds coins, unless `force`. Asks the mint about
+    /// its invoices (so run it off the dispatching thread).
     pub fn remove_mint(&self, url: &str, force: bool) -> Result<(), String> {
         let url = normalize(url)?;
+        let e = self.entry(&url)?;
+        if !force && (!e.proofs.is_empty() || !e.pending.is_empty()) {
+            return Err("the mint still holds coins in this wallet".into());
+        }
+        // A top-up whose invoice was asked for may have been paid, and a paid one is claimable
+        // for good: it goes only once the mint says it is unpaid, or, when the mint can't be
+        // reached and the user forces it, once its invoice expired (round 3, #3).
+        let invoices: Vec<(String, String, String, Option<u64>, u64)> = self.read(|s| {
+            s.ops
+                .iter()
+                .filter(|o| o.mint == url && o.outputs.is_empty())
+                .filter_map(|o| match &o.kind {
+                    OpKind::Mint { method, quote: Some(q), paid: false, expiry, .. } => Some((o.id.clone(), method.clone(), q.clone(), *expiry, o.amount)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let mut unpaid: BTreeSet<String> = BTreeSet::new();
+        if !invoices.is_empty() {
+            let c = MintClient::new(self.http(e.route), &url, &random_id());
+            let now_s = now_ms() / 1000;
+            for (id, method, q, expiry, amount) in &invoices {
+                match c.mint_quote_state(method, q) {
+                    Ok(v) if v["state"].as_str() == Some("UNPAID") && !quote_paid(&v, (*amount).max(1)) => {
+                        unpaid.insert(id.clone());
+                    }
+                    Ok(_) => {}
+                    Err(err) if force && expiry.is_some_and(|x| x < now_s) => {
+                        eprintln!("[cashu] removing a mint that couldn't be asked about an expired invoice: {err}");
+                        unpaid.insert(id.clone());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         self.change(|s| {
             let e = s.mints.get(&url).ok_or("unknown mint")?;
             if !force && (!e.proofs.is_empty() || !e.pending.is_empty()) {
                 return Err("the mint still holds coins in this wallet".into());
             }
-            // A payment, a swap or coins already paid for are under way there: removing the mint
-            // would forget them, even when forced (S10). An invoice nobody paid may go.
-            let running = s.ops.iter().filter(|o| o.mint == url && matches!(&o.kind, OpKind::Swap { .. } | OpKind::Melt { .. } | OpKind::Mint { paid: true, .. })).count();
+            // A payment, a swap, coins already paid for or an invoice that may have been paid are
+            // under way there: removing the mint would forget them, even when forced (S10). An
+            // invoice never asked for, or one the mint says nobody paid, may go.
+            let running = s
+                .ops
+                .iter()
+                .filter(|o| o.mint == url)
+                .filter(|o| match &o.kind {
+                    OpKind::Swap { .. } | OpKind::Melt { .. } => true,
+                    OpKind::Mint { quote, paid, .. } => *paid || !o.outputs.is_empty() || (quote.is_some() && !unpaid.contains(&o.id)),
+                })
+                .count();
             if running > 0 {
-                return Err(format!("{running} operation(s) at this mint aren't finished yet (see Activity); removing it now would lose them"));
+                return Err(format!("{running} operation(s) at this mint aren't finished yet, or an invoice there may have been paid (see Activity); removing it now could lose them"));
             }
             s.mints.remove(&url);
             s.scanned.remove(&url);
+            s.scan_floor.remove(&url);
             s.ops.retain(|o| o.mint != url);
             Ok(())
         })
@@ -784,14 +848,27 @@ impl Wallet {
 
     /// New outputs, derived from the seed (NUT-13). Their counters are reserved and written
     /// down first: a crash after this skips them (restore tolerates gaps), never reuses them.
+    #[cfg(test)]
     fn outputs(&self, keyset: Id, amounts: &[u64], send: bool) -> Result<Vec<Output>, String> {
-        self.change(|s| Self::make_outputs(s, keyset, amounts, send))
+        self.change(|s| Self::make_outputs(s, keyset, amounts, send, USER))
+    }
+
+    /// Counters of `k` (current seed) that may end up unused below a signed one: those in
+    /// unfinished operations' outputs, and those given back and not used again (round 3, #2).
+    fn unsettled(s: &State, k: &str) -> usize {
+        let fp = s.seed.as_ref().map(|x| x.fingerprint());
+        let held = s.ops.iter().flat_map(|o| &o.outputs).filter(|o| o.keyset == k && o.det && o.counter.is_some() && o.seed.is_some() && o.seed == fp).count();
+        held + s.spare.get(k).map_or(0, |x| x.len())
     }
 
     /// `outputs` inside a state change: the restore and lookup checks and the counters'
     /// reservation happen under one lock, so a restore can't start between them (round 2, #3).
-    fn make_outputs(s: &mut State, keyset: Id, amounts: &[u64], send: bool) -> Result<Vec<Output>, String> {
-        let n = u32::try_from(amounts.len()).map_err(|_| "too many outputs")?;
+    /// Given-back counters are used first, lowest first: each output says which counter it is,
+    /// so they needn't follow each other, and the holes they fill are below signed coins
+    /// (round 3, #2). `who` made the operation: apps share a smaller part of `MAX_UNSETTLED`.
+    fn make_outputs(s: &mut State, keyset: Id, amounts: &[u64], send: bool, who: &str) -> Result<Vec<Output>, String> {
+        let n = amounts.len();
+        u32::try_from(n).map_err(|_| "too many outputs")?;
         let k = keyset.to_string();
         if s.restoring {
             return Err(RESTORING.into());
@@ -804,19 +881,93 @@ impl Wallet {
         }
         let info = s.seed.as_ref().ok_or("the wallet has no seed")?;
         let (seed, fp) = (info.bytes()?, info.fingerprint());
+        // Reusing a given-back counter moves it from the pool into an operation: the count of
+        // counters at stake grows only by the new ones.
+        let spare_n = s.spare.get(&k).map_or(0, |x| x.len());
+        let new = n.saturating_sub(spare_n);
+        let cap = if who == USER { MAX_UNSETTLED } else { MAX_UNSETTLED_APPS };
+        if new > 0 && Self::unsettled(s, &k) + new > cap {
+            return Err(BUSY_COUNTERS.into());
+        }
+        let mut counters: Vec<u32> = Vec::with_capacity(n);
+        if let Some(sp) = s.spare.get_mut(&k) {
+            while counters.len() < n {
+                let Some(low) = sp.pop_first() else { break };
+                counters.push(low);
+            }
+            if sp.is_empty() {
+                s.spare.remove(&k);
+            }
+        }
         let c = s.counters.entry(k.clone()).or_insert(0);
         let start = *c;
-        *c = c.checked_add(n).ok_or("the keyset's counter ran out")?;
+        let more = u32::try_from(n - counters.len()).map_err(|_| "too many outputs")?;
+        *c = c.checked_add(more).ok_or("the keyset's counter ran out")?;
+        counters.extend(start..start + more);
         amounts
             .iter()
-            .enumerate()
-            .map(|(i, &a)| {
-                let counter = start + i as u32;
+            .zip(counters)
+            .map(|(&a, counter)| {
                 let (secret, r) = derive(&seed, keyset, counter)?;
                 let (b, r) = blind_message(&secret.to_bytes(), Some(r)).map_err(|e| e.to_string())?;
                 Ok(Output { amount: a, keyset: k.clone(), secret: secret.to_string(), r: r.to_secret_hex(), b: b.to_hex(), send, blank: false, det: true, counter: Some(counter), seed: Some(fp.clone()) })
             })
             .collect()
+    }
+
+    /// Which of `outputs` the mint has signed, asked of the mint itself (NUT-09). The only way
+    /// the wallet decides an output was never signed before giving its counter back: a mint's
+    /// error text says nothing reliable about it (round 3, #1). Err when it can't be asked or
+    /// answers for something else.
+    fn signed_now(c: &MintClient, outputs: &[Output]) -> Result<BTreeSet<String>, String> {
+        let mut signed = BTreeSet::new();
+        for chunk in outputs.chunks(RESTORE_BATCH as usize) {
+            let asked: BTreeSet<&str> = chunk.iter().map(|o| o.b.as_str()).collect();
+            let r = c.restore(Self::blinded(chunk)?)?;
+            if r.outputs.len() != r.signatures.len() || r.outputs.len() > chunk.len() {
+                return Err("the mint's restore answer doesn't fit what was asked".into());
+            }
+            for o in &r.outputs {
+                let b = o.blinded_secret.to_hex();
+                if !asked.contains(b.as_str()) {
+                    return Err("the mint answered for outputs we did not ask about".into());
+                }
+                signed.insert(b);
+            }
+        }
+        Ok(signed)
+    }
+
+    /// Of outputs about to be let go of, those the mint confirms it never signed: their counters
+    /// may be given back. Nothing when it can't be asked. When it signed some, this wallet's
+    /// counters are behind what the phrase used (another device with the same phrase, or a
+    /// counter wrongly given back): the mint's keysets are looked up again before any new
+    /// outputs there (`need_lookup`), and `true` says so.
+    fn verified_unsigned(&self, c: &MintClient, outputs: &[Output]) -> (Vec<Output>, bool) {
+        let ours: Vec<Output> = outputs.iter().filter(|o| o.det && o.counter.is_some()).cloned().collect();
+        if ours.is_empty() {
+            return (vec![], false);
+        }
+        match Self::signed_now(c, &ours) {
+            Ok(signed) => {
+                let collided = !signed.is_empty();
+                (ours.into_iter().filter(|o| !signed.contains(&o.b)).collect(), collided)
+            }
+            Err(e) => {
+                eprintln!("[cashu] couldn't ask the mint whether outputs were signed ({e}); their counters are not used again");
+                (vec![], false)
+            }
+        }
+    }
+
+    /// The phrase was used past this wallet's counters at `mint`: its keysets are looked up again
+    /// before any new outputs there (`ensure_scanned` does it), starting from where they are now.
+    fn need_lookup(s: &mut State, mint: &str, keysets: &BTreeSet<String>) {
+        let counters = s.counters.clone();
+        let f = s.scan_floor.entry(mint.to_string()).or_default();
+        for k in keysets {
+            f.entry(k.clone()).or_insert_with(|| counters.get(k).copied().unwrap_or(0));
+        }
     }
 
     /// Outputs about to be written into an operation: those derived from a seed the wallet no
@@ -943,12 +1094,16 @@ impl Wallet {
         let first = op.outputs.first().ok_or("the operation has no outputs")?;
         let keyset = Id::from_str(&first.keyset).map_err(|e| e.to_string())?;
         let amounts: Vec<u64> = op.outputs.iter().map(|o| o.amount).collect();
-        let mut fresh = self.outputs(keyset, &amounts, false)?;
-        for (n, o) in fresh.iter_mut().zip(&op.outputs) {
-            n.send = o.send;
-            n.blank = o.blank;
-        }
+        // Made and written into the operation in one change: nothing is reserved if it's gone.
         self.change(|s| {
+            if !s.ops.iter().any(|o| o.id == op.id) {
+                return Err(ALREADY_DONE.into());
+            }
+            let mut fresh = Self::make_outputs(s, keyset, &amounts, false, &op.app)?;
+            for (n, o) in fresh.iter_mut().zip(&op.outputs) {
+                n.send = o.send;
+                n.blank = o.blank;
+            }
             Self::attach(s, &mut fresh);
             let o = s.ops.iter_mut().find(|o| o.id == op.id).ok_or(ALREADY_DONE)?;
             o.outputs = fresh;
@@ -1078,18 +1233,24 @@ impl Wallet {
     }
 
     fn drop_op(&self, id: &str, give_back: Vec<Proof>, settles: Option<String>) -> Result<(), String> {
-        self.drop_op_with(id, give_back, settles, false)
+        self.drop_op_with(id, give_back, settles, vec![], false)
     }
 
-    /// `drop_op`; with `unsigned`, the mint never signed the operation's outputs, and their
-    /// counters are given back (round 2, #2).
-    fn drop_op_with(&self, id: &str, give_back: Vec<Proof>, settles: Option<String>, unsigned: bool) -> Result<(), String> {
+    /// `drop_op`; `free`: outputs of the operation the mint confirmed it never signed
+    /// (`verified_unsigned`), whose counters are given back (round 2, #2; round 3, #1).
+    /// `collided`: the mint had signed some of them, so its keysets are looked up again.
+    fn drop_op_with(&self, id: &str, give_back: Vec<Proof>, settles: Option<String>, free: Vec<Output>, collided: bool) -> Result<(), String> {
         self.change(|s| {
             let op = s.ops.iter().find(|o| o.id == id).cloned();
             s.ops.retain(|o| o.id != id);
             if let Some(op) = op {
-                if unsigned {
-                    Self::give_back(s, &op.outputs);
+                // Only outputs that are the operation's own.
+                let mine: BTreeSet<&str> = op.outputs.iter().map(|o| o.b.as_str()).collect();
+                let free: Vec<Output> = free.into_iter().filter(|o| mine.contains(o.b.as_str())).collect();
+                Self::give_back(s, &free);
+                if collided {
+                    let ks: BTreeSet<String> = op.outputs.iter().map(|o| o.keyset.clone()).collect();
+                    Self::need_lookup(s, &op.mint, &ks);
                 }
                 if let Some(e) = s.mints.get_mut(&op.mint) {
                     if let Some(t) = settles {
@@ -1258,7 +1419,7 @@ impl Wallet {
             let keyset = self.active_keyset(&op.mint, &op.unit, &op.id)?;
             op = self.change(|s| {
                 if s.ops.iter().find(|o| o.id == op.id).ok_or(ALREADY_DONE)?.outputs.is_empty() {
-                    let mut fresh = Self::make_outputs(s, keyset, &split(op.amount), false)?;
+                    let mut fresh = Self::make_outputs(s, keyset, &split(op.amount), false, &op.app)?;
                     Self::attach(s, &mut fresh);
                     s.ops.iter_mut().find(|o| o.id == op.id).ok_or(ALREADY_DONE)?.outputs = fresh;
                 }
@@ -1291,15 +1452,26 @@ impl Wallet {
             if quote_issued(&now, op.amount) {
                 return self.restore_op(&op, &c).map_err(|_| err);
             }
-            if attempt == 0 && already_signed(&err) && quote_paid(&now, op.amount) {
-                // Those counters were used before (by the phrase on another computer): look the
-                // phrase up here, then mint with counters past everything it has.
+            if !quote_paid(&now, op.amount) {
+                return Err(err);
+            }
+            // Paid, not issued, and refused. Whether the outputs were signed before is asked of
+            // the mint, not read from its error: CDK answers signed outputs with "Invoice already
+            // paid or pending" (round 3, #1).
+            let signed = Self::signed_now(&c, &op.outputs).map_err(|e| format!("{err}; couldn't ask the mint about the outputs ({e}); looked at again later"))?;
+            if signed.is_empty() {
+                // Not about our outputs: the operation keeps them and is tried again later.
+                return Err(format!("{err}; looked at again later"));
+            }
+            if attempt == 0 {
+                // Those counters were used before (by the phrase on another computer, or given
+                // back wrongly): look the phrase up here, then mint with counters past it.
                 eprintln!("[cashu] the mint already signed these outputs; looking the phrase up and minting past it");
                 self.rescan_for(&op)?;
                 op = self.renew_outputs(&op)?;
                 continue;
             }
-            return Err(err);
+            return Err(format!("{err}; looked at again later"));
         }
         Err("the mint keeps refusing these outputs; looked at again later".into())
     }
@@ -1373,7 +1545,8 @@ impl Wallet {
             }
             let keyset = self.active_keyset(&op.mint, &op.unit, &op.id)?;
             let next = self.change(|s| {
-                let mut fresh = Self::make_outputs(s, keyset, &split(op.amount), false)?;
+                let amounts = if op.app == USER { split(op.amount) } else { binary(op.amount) };
+                let mut fresh = Self::make_outputs(s, keyset, &amounts, false, &op.app)?;
                 Self::attach(s, &mut fresh);
                 let o = s.ops.iter_mut().find(|o| o.id == op.id).ok_or(ALREADY_DONE)?;
                 o.outputs = fresh;
@@ -1407,9 +1580,8 @@ impl Wallet {
             return Err(format!("{err}; some coins are still in use at the mint, so this is retried later"));
         }
         let ours = purpose == "send";
-        // The mint turned the request down without signing anything: our outputs' counters can
-        // be used again (round 2, #2). Not when it said they were signed before.
-        let unsigned = refused(&err) && !already_signed(&err);
+        // How many outputs an operation of this caller makes for an amount (round 2, #2).
+        let parts = |a: u64| if op.app == USER { split(a) } else { binary(a) };
         if count(cashu::nuts::State::Spent) == ys.len() {
             // Spent: by this swap, whose answer got lost, or by somebody else. Only the mint's
             // answer to "these outputs?" tells which; until it answers, the operation stays
@@ -1418,9 +1590,10 @@ impl Wallet {
                 Ok(v) => Ok(v),
                 Err(e) if e == NO_SIGS => {
                     // Somebody else redeemed them (a token taken by its recipient): nothing comes
-                    // back. The mint just said it signed none of our outputs, so their counters
-                    // are free again; an app handing in spent tokens counts as refused (round 2, #2).
-                    self.drop_op_with(&op.id, vec![], settles.clone(), true)?;
+                    // back. The mint just said it signed none of our outputs (that answer is
+                    // the check), so their counters are free again; an app handing in spent
+                    // tokens counts as refused (round 2, #2).
+                    self.drop_op_with(&op.id, vec![], settles.clone(), op.outputs.clone(), false)?;
                     if op.app != USER && purpose == "receive" {
                         self.note_refused(&op.app);
                     }
@@ -1429,22 +1602,45 @@ impl Wallet {
                 Err(e) => Err(format!("{err}; the coins were spent, and the new ones couldn't be fetched yet ({e}); looked at again later")),
             };
         }
+        // Some or all of the coins are unspent, so the swap did not happen (it is all or
+        // nothing). Whether the mint signed our outputs before is asked of the mint, never read
+        // from its error (CDK says "Duplicate outputs", others "already signed"; round 3, #1).
+        // A counter is given back only when the mint answered this request with a refusal (a
+        // request still on its way could yet be signed) and says it never signed it.
+        let signed = Self::signed_now(&c, &op.outputs);
+        if let Ok(sig) = &signed {
+            if !sig.is_empty() {
+                // Our outputs' counters were used before: look the phrase up, then swap past it.
+                // Never dropped for it, whatever the depth: the coins are good.
+                if depth < 2 {
+                    self.rescan_for(op)?;
+                    let next = self.renew_outputs(op)?;
+                    return self.run_swap_at(&next, depth + 1);
+                }
+                if ours {
+                    // Our own coins go back (the unspent ones); the mint's keysets are looked
+                    // up again before the next outputs there.
+                    let good: Vec<Proof> = inputs.iter().filter(|p| p.y().ok().is_some_and(|y| state_of(&y) == Some(cashu::nuts::State::Unspent))).cloned().collect();
+                    self.drop_op_with(&op.id, good, None, vec![], true)?;
+                    return Err(format!("{err}; the coins are back in the wallet, send again"));
+                }
+                return Err(format!("{err}; the mint signed these outputs before, so this is looked at again later"));
+            }
+        }
+        let checked = signed.is_ok();
+        let free = |o: &Op| if checked && refused(&err) { o.outputs.clone() } else { vec![] };
         if count(cashu::nuts::State::Unspent) == ys.len() {
             // Nothing happened at the mint.
             if ours {
-                self.drop_op_with(&op.id, inputs.clone(), None, unsigned)?;
+                self.drop_op_with(&op.id, inputs.clone(), None, free(op), false)?;
                 return Err(format!("{err}; the coins are back in the wallet"));
             }
-            if already_signed(&err) && depth == 0 {
-                // Our outputs' counters were used before: look the phrase up, then swap past it.
-                self.rescan_for(op)?;
-                let next = self.renew_outputs(op)?;
-                return self.run_swap_at(&next, depth + 1);
-            }
-            if refused(&err) {
-                // The mint won't take this token (forged, wrong keys, …): nothing was received,
-                // and asking again won't change that (reviewer #1).
-                self.drop_op_with(&op.id, vec![], None, true)?;
+            if refused(&err) && checked && !already_signed(&err) {
+                // The mint won't take this token (forged, wrong keys, …) and says it signed none
+                // of our outputs: the refusal is about the token, nothing was received, and asking
+                // again won't change that (reviewer #1). A refusal that could be about our outputs
+                // never drops a token whose coins are unspent (round 3, #1).
+                self.drop_op_with(&op.id, vec![], None, free(op), false)?;
                 if op.app != USER {
                     self.note_refused(&op.app);
                 }
@@ -1457,28 +1653,35 @@ impl Wallet {
         let is_unspent = |p: &Proof| p.y().ok().is_some_and(|y| state_of(&y) == Some(cashu::nuts::State::Unspent));
         let good: Vec<Proof> = inputs.iter().filter(|p| is_unspent(p)).cloned().collect();
         let lost = sum(inputs).saturating_sub(sum(&good));
+        // Some inputs are spent, so this request can never be carried out, wherever it is:
+        // outputs the mint confirms unsigned are free again.
+        let free_old = if checked { op.outputs.clone() } else { vec![] };
         if ours {
             // Our own coins: the unspent ones go straight back.
-            self.drop_op_with(&op.id, good, None, unsigned)?;
+            self.drop_op_with(&op.id, good, None, free_old, false)?;
             self.note_loss(op, lost);
             return Err(format!("{err}; {lost} {} of these coins were already spent, the rest are back in the wallet", op.unit));
         }
         // Somebody else's token: swap what is left of it.
         let fee = fee(&e.keysets, &good);
-        if sum(&good) <= fee || depth >= 4 {
-            self.drop_op_with(&op.id, vec![], settles.clone(), unsigned)?;
+        if sum(&good) <= fee {
+            self.drop_op_with(&op.id, vec![], settles.clone(), free_old, false)?;
             self.note_loss(op, lost);
             return Ok(json!({ "state": "done", "amount": 0, "alreadySpent": true }));
+        }
+        if depth >= 4 {
+            // Coins of it are still good: never dropped, looked at again later.
+            return Err(format!("{err}; part of the token was spent meanwhile, the rest is looked at again later"));
         }
         let keyset = self.active_keyset(&op.mint, &op.unit, &op.id)?;
         let amount = sum(&good) - fee;
         let next = self.change(|st| {
             // The refused outputs' counters first, then the new ones, in one change.
             let old = st.ops.iter().find(|o| o.id == op.id).ok_or("the operation is gone")?.outputs.clone();
-            if unsigned {
-                Self::give_back(st, &old);
-            }
-            let mut outputs = Self::make_outputs(st, keyset, &split(amount), false)?;
+            let mine: BTreeSet<&str> = old.iter().map(|o| o.b.as_str()).collect();
+            let back: Vec<Output> = free_old.iter().filter(|o| mine.contains(o.b.as_str())).cloned().collect();
+            Self::give_back(st, &back);
+            let mut outputs = Self::make_outputs(st, keyset, &parts(amount), false, &op.app)?;
             Self::attach(st, &mut outputs);
             let o = st.ops.iter_mut().find(|o| o.id == op.id).ok_or("the operation is gone")?;
             if let OpKind::Swap { inputs, .. } = &mut o.kind {
@@ -1571,15 +1774,13 @@ impl Wallet {
         let e = self.entry(&mint)?;
         let over = sum(&coins).saturating_sub(amount.saturating_add(fee(&e.keysets, &coins)));
         let blanks = (64 - over.leading_zeros()) as usize;
-        let mut outputs = self.outputs(keyset, &vec![1; blanks], false)?;
-        outputs.iter_mut().for_each(|o| o.blank = true);
         let inv = q["invoice"].as_str().unwrap_or_default().to_string();
-        let op = Op {
+        let mut op = Op {
             id: random_id(),
             mint,
             unit: unit.into(),
             amount,
-            outputs,
+            outputs: vec![],
             kind: OpKind::Melt { invoice: inv.clone(), quote, reserve, inputs: coins.clone(), pays },
             app: USER.into(),
             grant: None,
@@ -1587,7 +1788,9 @@ impl Wallet {
             error: None,
         };
         let id = op.id.clone();
-        // Written down together with the check, so two payments of one invoice can't both start.
+        // Written down together with the check, so two payments of one invoice can't both start;
+        // the blank outputs are made in the same change, so a refused check reserves no
+        // counters (round 3, #6).
         self.change(|s| {
             if let Some(e) = invoice_used(s, &inv) {
                 return Err(e);
@@ -1598,6 +1801,10 @@ impl Wallet {
                 return Err("the coins changed meanwhile; try again".into());
             }
             e.proofs.retain(|p| !ys.contains(&p.secret));
+            let mut outputs = Self::make_outputs(s, keyset, &vec![1; blanks], false, USER)?;
+            outputs.iter_mut().for_each(|o| o.blank = true);
+            Self::attach(s, &mut outputs);
+            op.outputs = outputs;
             s.ops.push(op.clone());
             Ok(())
         })?;
@@ -1662,9 +1869,20 @@ impl Wallet {
         let good: Vec<Proof> = inputs.iter().filter(|p| p.y().ok().is_some_and(|y| states.states.iter().any(|s| s.y == y && s.state == cashu::nuts::State::Unspent))).cloned().collect();
         let back = sum(&good);
         let lost = sum(inputs).saturating_sub(back);
-        // Every coin unspent: nothing was paid and no change signed, so the blank outputs'
-        // counters are free again (round 2, #2).
-        self.drop_op_with(&op.id, good, None, lost == 0)?;
+        // Every coin unspent: nothing was paid. The blank outputs' counters are free again only
+        // where the mint says it never signed them (round 2, #2; round 3, #1): CDK refuses a
+        // payment whose blank outputs it signed before with "Invoice already paid or pending",
+        // and giving those back would hit them again on every payment.
+        let (free, collided) = if lost == 0 { self.verified_unsigned(c, &op.outputs) } else { (vec![], false) };
+        self.drop_op_with(&op.id, good, None, free, collided)?;
+        if collided {
+            // Look the phrase up now (this mint's lock is held), so the next payment works; if
+            // that fails, the next operation here does it first.
+            eprintln!("[cashu] the mint had signed this payment's blank outputs before; looking the phrase up");
+            if let Err(e) = self.rescan_locked(&op.mint) {
+                eprintln!("[cashu] the lookup failed ({e}); done before the next outputs at this mint");
+            }
+        }
         // A move that failed: its invoice at the other mint will never be paid (W5).
         if let OpKind::Melt { pays: Some(m), .. } = &op.kind {
             let _ = self.drop_op(m, vec![], None);
@@ -1683,16 +1901,51 @@ impl Wallet {
     /// Paid: the change (signatures on our blank outputs, in their order) comes back in.
     fn finish_melt(&self, op: &Op, c: &MintClient, r: &Value) -> Result<Value, String> {
         let OpKind::Melt { inputs, pays, .. } = &op.kind else { unreachable!() };
-        let mut sigs: Vec<BlindSignature> = serde_json::from_value(r["change"].clone()).unwrap_or_default();
-        if sigs.is_empty() && !op.outputs.is_empty() {
+        let given: Vec<BlindSignature> = serde_json::from_value(r["change"].clone()).unwrap_or_default();
+        // Each signature with its blank output, and the blank outputs the mint confirms it
+        // never signed (their counters are free again).
+        let pairs: Vec<(Output, BlindSignature)>;
+        let mut free: Vec<Output> = vec![];
+        let mut collided = false;
+        if given.is_empty() && !op.outputs.is_empty() {
             // The change went with a lost answer: the mint keeps the signatures (NUT-09). If it
             // can't be asked now, the payment (and its blank outputs) stays for later (W2).
             let rr = c.restore(Self::blinded(&op.outputs)?).map_err(|e| format!("paid, but the change couldn't be fetched yet ({e}); looked at again later"))?;
+            if rr.outputs.len() != rr.signatures.len() || rr.outputs.len() > op.outputs.len() {
+                return Err("paid, but the mint's answer about the change doesn't fit what was asked; looked at again later".into());
+            }
             let by_b: BTreeMap<String, BlindSignature> = rr.outputs.iter().zip(rr.signatures).map(|(o, s)| (o.blinded_secret.to_hex(), s)).collect();
-            sigs = op.outputs.iter().map_while(|o| by_b.get(&o.b).cloned()).collect();
+            if by_b.keys().any(|b| !op.outputs.iter().any(|o| &o.b == b)) {
+                return Err("paid, but the mint answered about outputs we did not ask about; looked at again later".into());
+            }
+            pairs = op.outputs.iter().filter_map(|o| by_b.get(&o.b).map(|s| (o.clone(), s.clone()))).collect();
+            // Change is signed on the first blank outputs, in order. Only then are the ones
+            // after the last signed one known to be unsigned; an answer with a hole in it gives
+            // nothing back (round 3, #6).
+            let k = pairs.len();
+            if op.outputs[..k].iter().all(|o| by_b.contains_key(&o.b)) {
+                free = op.outputs[k..].to_vec();
+            } else {
+                eprintln!("[cashu] the mint's change answer has a hole; no blank outputs' counters are used again");
+            }
+        } else {
+            if given.len() > op.outputs.len() {
+                return Err("the mint returned more change than it was asked for".into());
+            }
+            let k = given.len();
+            pairs = op.outputs.iter().cloned().zip(given).collect();
+            // The blank outputs left without change: free only once the mint says it never
+            // signed them (round 3, #1).
+            let rest = &op.outputs[k..];
+            if !rest.is_empty() {
+                let (unsigned, hit) = self.verified_unsigned(c, rest);
+                collided = hit;
+                if !hit {
+                    free = unsigned;
+                }
+            }
         }
-        let used = sigs.len().min(op.outputs.len());
-        let change = self.unblind_change(&op.mint, &op.outputs, sigs)?;
+        let change = self.unblind_change(&op.mint, &pairs)?;
         let back = sum(&change);
         // Change is at most what was left of the coins after the invoice (S9): more is a mint
         // making up coins, and the payment stays until it answers properly.
@@ -1717,9 +1970,13 @@ impl Wallet {
                 }
             }
             Self::mark_legacy(s, &op2, &change);
-            // Blank outputs the mint left without change are never signed now: their counters
-            // are free again, or zero-change payments in a row would add up to a gap (round 2, #2).
-            Self::give_back(s, &op2.outputs[used..]);
+            // Blank outputs the mint left without change, checked unsigned: their counters are
+            // free again, or zero-change payments in a row would add up to a gap (round 2, #2).
+            Self::give_back(s, &free);
+            if collided {
+                let ks: BTreeSet<String> = op2.outputs.iter().map(|o| o.keyset.clone()).collect();
+                Self::need_lookup(s, &op2.mint, &ks);
+            }
             Self::add_coins(s, &op2.mint, change)?;
             Self::history(s, "paid", &op2.mint, &op2.unit, cost, &op2.app);
             Ok(())
@@ -1734,13 +1991,10 @@ impl Wallet {
     }
 
     /// Coins from the signatures on blank outputs, whatever amount each carries.
-    fn unblind_change(&self, mint: &str, outputs: &[Output], sigs: Vec<BlindSignature>) -> Result<Vec<Proof>, String> {
-        if sigs.len() > outputs.len() {
-            return Err("the mint returned more change than it was asked for".into());
-        }
+    fn unblind_change(&self, mint: &str, pairs: &[(Output, BlindSignature)]) -> Result<Vec<Proof>, String> {
         let e = self.entry(mint)?;
         let mut out = vec![];
-        for (o, sig) in outputs.iter().zip(sigs) {
+        for (o, sig) in pairs {
             if !o.blank || sig.keyset_id.to_string() != o.keyset {
                 return Err("the mint signed something we did not ask for".into());
             }
@@ -1750,7 +2004,7 @@ impl Wallet {
             sig.verify_dleq(key, b).map_err(|e| format!("the mint's signature does not prove its key ({e}); refusing coins that could be marked"))?;
             let r = SecretKey::from_hex(&o.r).map_err(|e| e.to_string())?;
             let secret = Secret::from_str(&o.secret).map_err(|e| e.to_string())?;
-            let mut p = construct_proofs(vec![sig], vec![r], vec![secret], keys).map_err(|e| e.to_string())?;
+            let mut p = construct_proofs(vec![sig.clone()], vec![r], vec![secret], keys).map_err(|e| e.to_string())?;
             out.push(p.remove(0));
         }
         Ok(out)
@@ -1817,10 +2071,19 @@ impl Wallet {
     }
 
     fn add_op(&self, op: Op, take: &[Proof]) -> Result<String, String> {
+        self.add_op_with(op, take, |_| Ok(vec![]))
+    }
+
+    /// `add_op`, with outputs made by `make` in the same state change: if the operation can't
+    /// be written down (its coins went meanwhile, …), no counters were reserved for it (round 3,
+    /// #6). `make`'s outputs come after any the operation already has.
+    fn add_op_with(&self, op: Op, take: &[Proof], make: impl FnOnce(&mut State) -> Result<Vec<Output>, String>) -> Result<String, String> {
         let id = op.id.clone();
         let take: Vec<String> = take.iter().map(|p| p.secret.to_string()).collect();
         let mut op = op;
         self.change(|s| {
+            let made = make(s)?;
+            op.outputs.extend(made);
             Self::attach(s, &mut op.outputs);
             if !take.is_empty() {
                 let e = s.mints.get_mut(&op.mint).ok_or("unknown mint")?;
@@ -1873,20 +2136,30 @@ impl Wallet {
         // A token an app hands in makes at most 64 outputs (powers of two): fewer counters at
         // stake if the mint refuses it (round 2, #2).
         let amounts = if app == USER { split(total - fee) } else { binary(total - fee) };
-        let outputs = self.outputs(keyset, &amounts, false)?;
+        let refused = if app == USER { 0 } else { self.refused_lately(app) };
         let op = Op {
             id: random_id(),
             mint,
             unit,
             amount: total - fee,
-            outputs,
+            outputs: vec![],
             kind: OpKind::Swap { inputs: proofs, purpose: purpose.into(), settles },
             app: app.into(),
             grant,
             created_at: now_ms(),
             error: None,
         };
-        self.add_op(op, &[])
+        self.add_op_with(op, &[], |s| {
+            // The app's tokens under way count against its refusals too: started together, they
+            // could otherwise all be refused before the first refusal is counted (round 3, #2).
+            if app != USER {
+                let under_way = s.ops.iter().filter(|o| o.app == app && matches!(&o.kind, OpKind::Swap { .. })).count();
+                if refused + under_way >= MAX_REFUSED {
+                    return Err("busy: this app has too many tokens under way or refused lately; try again later".into());
+                }
+            }
+            Self::make_outputs(s, keyset, &amounts, false, app)
+        })
     }
 
     /// Writes down a mint operation locked to a fresh key, and answers that key (public), so the
@@ -2063,21 +2336,28 @@ impl Wallet {
         if total < amount + fee {
             return Err("not enough in the wallet to cover the mint's fee".into());
         }
-        let mut outputs = self.outputs(keyset, &binary(amount), true)?;
-        outputs.extend(self.outputs(keyset, &split(total - amount - fee), false)?);
         let op = Op {
             id: random_id(),
             mint,
             unit: unit.into(),
             amount,
-            outputs,
+            outputs: vec![],
             kind: OpKind::Swap { inputs: coins.clone(), purpose: "send".into(), settles: None },
             app: USER.into(),
             grant: None,
             created_at: now_ms(),
             error: None,
         };
-        let id = self.add_op(op, &coins)?;
+        // Both sets of outputs in one reservation, in the change that writes the operation down
+        // (round 3, #6).
+        let mut amounts = binary(amount);
+        let n_send = amounts.len();
+        amounts.extend(split(total - amount - fee));
+        let id = self.add_op_with(op, &coins, |s| {
+            let mut outs = Self::make_outputs(s, keyset, &amounts, false, USER)?;
+            outs.iter_mut().take(n_send).for_each(|o| o.send = true);
+            Ok(outs)
+        })?;
         self.run(&id)
     }
 
@@ -2363,14 +2643,15 @@ impl Wallet {
                     mint: mint.clone(),
                     unit: unit.clone(),
                     amount: total - fee,
-                    outputs: self.outputs(keyset, &split(total - fee), false)?,
+                    outputs: vec![],
                     kind: OpKind::Swap { inputs: coins.clone(), purpose: "restorable".into(), settles: None },
                     app: USER.into(),
                     grant: None,
                     created_at: now_ms(),
                     error: None,
                 };
-                let id = self.add_op(op, &coins)?;
+                let amounts = split(total - fee);
+                let id = self.add_op_with(op, &coins, |s| Self::make_outputs(s, keyset, &amounts, false, USER))?;
                 self.run(&id)
             })();
             out.push(match r {
@@ -2496,9 +2777,18 @@ impl Wallet {
         }
         let ids: Vec<String> = keysets.iter().map(|k| k.id.to_string()).collect();
         self.ensure_keys(mint, &ids, &iso)?;
+        // The phrase this lookup is for. A restore of another phrase may switch the wallet's
+        // seed while this runs (it doesn't wait for this mint's lock): then nothing of this
+        // lookup is written down, not its counters, not its coins, not "looked up" (round 3, #5).
+        let fp = self.read(|s| s.seed.as_ref().and_then(|x| x.bytes().ok().filter(|b| b == seed).map(|_| x.fingerprint())));
+        let Some(fp) = fp else { return Err(PHRASE_CHANGED.into()) };
+        let same_seed = |s: &State| s.seed.as_ref().map(|x| x.fingerprint()).as_ref() == Some(&fp);
         // Each keyset's counter before the lookup, written down until it ends (a lookup cut
         // short keeps the first one), and no outputs from these keysets meanwhile.
         let floors: BTreeMap<String, u32> = self.change(|s| {
+            if !same_seed(s) {
+                return Err(PHRASE_CHANGED.into());
+            }
             if ids.iter().any(|k| s.scanning.contains(k)) {
                 return Err(LOOKING_UP.into());
             }
@@ -2516,6 +2806,8 @@ impl Wallet {
         let mut found: Vec<(Proof, String)> = vec![];
         // Per keyset: one past the highest counter the mint has a signature for.
         let mut signed_to: BTreeMap<String, u32> = BTreeMap::new();
+        // Per keyset: every counter the mint has a signature for.
+        let mut signed_at: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut scanned_to: BTreeMap<String, u32> = BTreeMap::new();
         let mut requests = 0u32;
@@ -2557,6 +2849,7 @@ impl Wallet {
                     found.push((p.remove(0), k.unit.to_string()));
                     let hi = signed_to.entry(k.id.to_string()).or_insert(0);
                     *hi = (*hi).max(counter + 1);
+                    signed_at.entry(k.id.to_string()).or_default().insert(*counter);
                     new_here += 1;
                 }
                 if found.len() > RESTORE_MAX_FOUND {
@@ -2566,6 +2859,9 @@ impl Wallet {
                 from += RESTORE_BATCH;
                 let (id, hw) = (k.id.to_string(), from);
                 self.change(|s| {
+                    if !same_seed(s) {
+                        return Err(PHRASE_CHANGED.into());
+                    }
                     let c = s.counters.entry(id).or_insert(0);
                     *c = (*c).max(hw);
                     Ok(())
@@ -2590,6 +2886,9 @@ impl Wallet {
         }
         let mut got: BTreeMap<String, u64> = BTreeMap::new();
         self.change(|s| {
+            if !same_seed(s) {
+                return Err(PHRASE_CHANGED.into());
+            }
             // Coins the wallet already accounts for (its own, a token it handed out, an
             // operation under way) are not credited again (S2).
             let mut have = Self::all_secrets(s);
@@ -2613,6 +2912,15 @@ impl Wallet {
             for k in &ids {
                 let floor = floors.get(k).copied().unwrap_or(0);
                 let next = signed_to.get(k).copied().unwrap_or(0).max(floor);
+                // A given-back counter the mint just showed it signed is not free: out of the
+                // pool before anything steps back over it (round 3, #4). The lookup asked about
+                // every counter below `next`, so the others in the pool are free indeed.
+                if let (Some(sp), Some(sig)) = (s.spare.get_mut(k), signed_at.get(k)) {
+                    sp.retain(|x| !sig.contains(x));
+                    if sp.is_empty() {
+                        s.spare.remove(k);
+                    }
+                }
                 s.counters.insert(k.clone(), next);
                 Self::compact(s, k);
                 // compact forgets spare counters at or above the counter.
@@ -2642,6 +2950,10 @@ pub const RESTORE_MAX_FOUND: usize = 20_000;
 #[cfg(test)]
 #[path = "regress.rs"]
 mod regress;
+
+#[cfg(test)]
+#[path = "regress_live.rs"]
+mod regress_live;
 
 #[cfg(test)]
 mod tests {
