@@ -10,7 +10,11 @@ use logos_cashu_wallet::wallet::{Route, Wallet, USER};
 use serde_json::{json, Value};
 
 fn env() -> Option<(String, String)> {
-    Some((std::env::var("MINT_A").ok()?, std::env::var("MINT_B").ok()?))
+    let v = (|| Some((std::env::var("MINT_A").ok()?, std::env::var("MINT_B").ok()?)))();
+    if v.is_none() {
+        eprintln!("SKIPPED: set MINT_A and MINT_B to run these live tests against real mints");
+    }
+    v
 }
 
 /// Real exchanges, but the answer of the next call to a path containing `lose` is lost.
@@ -152,4 +156,41 @@ fn a_pending_payment_keeps_its_coins_across_a_restart() {
     assert_eq!(bal(&w, &a), after);
     let ov = w.overview();
     assert!(ov["operations"].as_array().unwrap().iter().any(|o| o["id"] == op.as_str() && o["kind"] == "pay"), "{ov}");
+}
+
+#[test]
+fn a_move_is_quoted_before_it_is_paid() {
+    let Some((w, _net, a, b, _d)) = setup() else { return };
+    let q = w.quote_move(&a, &b, "sat", 200).unwrap();
+    assert_eq!(q["amount"], 200, "{q}");
+    let max = q["maxCost"].as_u64().unwrap();
+    assert!(max >= 200 + q["feeReserve"].as_u64().unwrap(), "{q}");
+    assert_eq!(bal(&w, &a), 1000, "nothing taken by the quote");
+    let op = q["operation"].as_str().unwrap();
+    // Less than the quoted cost is refused, and nothing is taken.
+    assert!(w.confirm_move(op, &a, 200).unwrap_err().contains("more than 200"));
+    assert_eq!(bal(&w, &a), 1000);
+    let melt = w.confirm_move(op, &a, max).unwrap();
+    // The same move can't be paid twice.
+    assert!(w.confirm_move(op, &a, max).is_err());
+    let r = w.run(&melt).unwrap();
+    assert_eq!(r["state"], "done", "{r}");
+    assert_eq!(r["minted"]["state"], "done", "{r}");
+    assert_eq!(bal(&w, &b), 200);
+    assert!(r["cost"].as_u64().unwrap() <= max, "{r}");
+    // Running it again (a stale retry) changes nothing.
+    let before = (bal(&w, &a), bal(&w, &b));
+    assert!(w.run(&melt).is_err());
+    assert_eq!((bal(&w, &a), bal(&w, &b)), before);
+    assert!(w.read(|s| s.ops.is_empty()));
+}
+
+#[test]
+fn a_paid_invoice_is_not_paid_again() {
+    let Some((w, _net, a, b, _d)) = setup() else { return };
+    let (_, inv) = invoice(&w, &b, 40, None);
+    let (op, _) = w.prepare_melt(&a, "sat", &inv, 1000, None).unwrap();
+    assert!(w.prepare_melt(&a, "sat", &inv, 1000, None).unwrap_err().contains("already being paid"));
+    assert_eq!(w.run(&op).unwrap()["state"], "done");
+    assert!(w.quote_invoice(&a, "sat", &inv).unwrap_err().contains("already paid"));
 }

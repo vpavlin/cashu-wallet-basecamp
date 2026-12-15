@@ -87,6 +87,12 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     fn move_sats(&self, from: String, to: String, unit: String, amount: i64) -> String;
     /// Looks at a waiting operation again now. The user only. A job.
     fn retry(&self, operation: String) -> String;
+    /// Step one of a move: the other mint's invoice for `amount` and what paying it from `from`
+    /// costs at most. The user only. A job: `{ operation, amount, feeReserve, inputFee, maxCost }`.
+    fn quote_move(&self, from: String, to: String, unit: String, amount: i64) -> String;
+    /// Step two: pays the quoted move `operation` from `from`, costing at most `max`. The user
+    /// only. A job, like move_sats.
+    fn confirm_move(&self, operation: String, from: String, max: i64) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
@@ -210,10 +216,13 @@ impl CashuWalletModuleImpl {
             if g.state == GrantState::Active && w.read(|s| !s.mints.contains_key(&g.mint)) {
                 let w = w.clone();
                 let mint = g.mint.clone();
-                let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-                // Busy: the decision stands; the mint is added by the app's next mint request.
-                match self.job_start(USER, move || w.add_mint(&mint, route)) {
-                    Ok(j) => out["job"] = j["job"].clone(),
+                // Only through Tor, never a local address: a mint there is added by hand (CW-1).
+                match crate::wallet::auto_route(&mint) {
+                    // Busy: the decision stands; the mint is added by the app's next mint request.
+                    Ok(route) => match self.job_start(USER, move || w.add_mint(&mint, route)) {
+                        Ok(j) => out["job"] = j["job"].clone(),
+                        Err(e) => out["mintLater"] = e.into(),
+                    },
                     Err(e) => out["mintLater"] = e.into(),
                 }
             }
@@ -384,8 +393,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                 // that job while the wallet was busy): add it here first (PA-7, PA-13).
                 let m = normalize(&mint)?;
                 if w.read(|s| !s.mints.contains_key(&m)) {
-                    let route = if crate::wallet::check_route(&m, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-                    w.add_mint(&m, route)?;
+                    w.add_mint(&m, crate::wallet::auto_route(&m)?)?;
                 }
                 let (op, lock) = w.prepare_mint(&mint, &method, &unit, a, &me)?;
                 Ok(json!({ "operation": op, "lock": lock }))
@@ -458,6 +466,25 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         })
     }
 
+    fn quote_move(&self, from: String, to: String, unit: String, amount_: i64) -> String {
+        self.user(|w| {
+            let a = amount(amount_)?;
+            let w = w.clone();
+            self.job_start(USER, move || w.quote_move(&from, &to, &unit, a))
+        })
+    }
+
+    fn confirm_move(&self, operation: String, from: String, max: i64) -> String {
+        self.user(|w| {
+            let max = amount(max)?;
+            let w = w.clone();
+            self.job_start(USER, move || {
+                let melt = w.confirm_move(&operation, &from, max)?;
+                w.run(&melt)
+            })
+        })
+    }
+
     fn retry(&self, operation: String) -> String {
         self.user(|w| {
             let w = w.clone();
@@ -490,6 +517,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                         for op in w.retryable() {
                             match w.run(&op) {
                                 Ok(_) => emit_changed("wallet"),
+                                Err(e) if e == crate::wallet::ALREADY_DONE => {}
                                 Err(e) => eprintln!("[cashu_wallet] operation {op} still waits: {e}"),
                             }
                         }

@@ -39,6 +39,7 @@ Item {
     property string sentWhat: ""
     property bool sending: false
     // pay out (Lightning) and move between mints
+    property var moveQuote: null         // { operation, amount, feeReserve, inputFee, maxCost, mint, to } once checked
     property var payQuote: null          // { amount, feeReserve, mint, invoice } once checked
     property string payStep: ""          // "quote", "pay" while busy
     property string payNote: ""
@@ -92,7 +93,15 @@ Item {
         var now = Date.now()
         for (var id in waiting) if (now - waiting[id].at > 25000) answered(id, "")
     }
-    function notify(title, message, bad) { toast.severity = bad ? LogosNotice.Error : LogosNotice.Success; toast.show(title, message || "") }
+    // Text from apps, mints and tokens shown as plain text: no markup reaches a rich-text view.
+    function safe(t) { return String(t === undefined || t === null ? "" : t).replace(/</g, "\u2039").replace(/>/g, "\u203a") }
+    // `bad`: true = failed, "wait" = still under way (not a failure), else done.
+    function notify(title, message, bad) {
+        toast.severity = bad === "wait" ? LogosNotice.Warning : bad ? LogosNotice.Error : LogosNotice.Success
+        toast.show(safe(title), safe(message || ""))
+    }
+    // An answer that means "not done yet, the wallet keeps at it", not a failure.
+    function later(e) { e = String(e || ""); return e.indexOf("looked at again later") >= 0 || e.indexOf("under way") >= 0 }
     function refresh() {
         call("status", [], function (v) {
             if (v && v.ok) { st = v; loaded = true; loadError = "" }
@@ -193,7 +202,8 @@ Item {
     // ── activity ──
     function isOut(k) { return k === "spent" || k === "sent" || k === "lost" || k === "paid" }
     function satAccounts() { return spendable().filter(function (a) { return a.unit === "sat" }) }
-    function payFailed(e) { payStep = ""; payNote = e; payNoteBad = true }
+    function payFailed(e) { payStep = ""; payNote = e; payNoteBad = !later(e) }
+    function maxCost(q) { return q.maxCost !== undefined ? q.maxCost : q.amount + q.feeReserve }
     function payDone(r) {
         payStep = ""; payQuote = null; payNoteBad = false
         payNote = r.state === "pending" ? "The payment is under way. Lightning can take a while; the wallet keeps checking, and the coins come back if it fails."
@@ -201,7 +211,7 @@ Item {
         if (r.state !== "pending") payBox.text = ""
     }
     function moveDone(r) {
-        moving = false; moveNoteBad = false
+        moving = false; moveNoteBad = false; moveQuote = null
         if (r.state === "pending") { moveNote = "Paid, the Lightning payment is still under way. The coins appear at the other mint once it lands (the wallet keeps checking)."; return }
         var got = r.minted && r.minted.state === "done"
         moveNote = got ? "Done: moved " + amountText(r.paid, "sat") + (r.fee ? " for a " + amountText(r.fee, "sat") + " routing fee" : "") + "."
@@ -248,13 +258,13 @@ Item {
                 Layout.fillWidth: true; spacing: Theme.spacing.tiny
                 RowLayout {
                     spacing: Theme.spacing.small
-                    LogosText { text: "Cashu Wallet"; font.pixelSize: Theme.typography.titleText; font.weight: Theme.typography.weightBold }
+                    LogosText { textFormat: Text.PlainText; text: "Cashu Wallet"; font.pixelSize: Theme.typography.titleText; font.weight: Theme.typography.weightBold }
                     LogosInfoButton {
                         title: "Cashu e-cash"
                         text: "Coins issued by mints you choose. A mint can't see who holds or spends its coins, and other Logos apps can pay with them only within limits you allow here. Your coins are only as safe as the mint that issued them: keep small amounts, at mints you trust."
                     }
                 }
-                LogosText { text: "Private e-cash for Logos apps: coins from mints you trust, reached over Tor."; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                LogosText { textFormat: Text.PlainText; text: "Private e-cash for Logos apps: coins from mints you trust, reached over Tor."; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
             }
             LogosBadge { visible: root.busy(); text: "Working…"; color: Theme.palette.info }
         }
@@ -262,12 +272,12 @@ Item {
         LogosNotice {
             visible: !root.loaded && root.loadError !== ""
             Layout.fillWidth: true; severity: LogosNotice.Error
-            title: "The wallet isn't available"; message: root.loadError
+            title: "The wallet isn't available"; message: root.safe(root.loadError)
         }
         LogosNotice {
             visible: root.pendingGrants().length > 0 && tabs.currentIndex !== 4
             Layout.fillWidth: true; severity: LogosNotice.Warning
-            title: root.pendingGrants().length === 1 ? root.pendingGrants()[0].app + " asks to spend from your wallet" : root.pendingGrants().length + " apps ask to spend from your wallet"
+            title: root.pendingGrants().length === 1 ? root.safe(root.pendingGrants()[0].app) + " asks to spend from your wallet" : root.pendingGrants().length + " apps ask to spend from your wallet"
             message: "Nothing is spent until you allow it, and only up to the limit you see."
             actions: [ LogosButton { text: "Review"; compact: true; variant: LogosButton.Variant.Primary; onClicked: tabs.currentIndex = 4 } ]
         }
@@ -295,8 +305,8 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "No coins yet"; font.pixelSize: Theme.typography.subtitleText; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                        LogosText { textFormat: Text.PlainText; text: "No coins yet"; font.pixelSize: Theme.typography.subtitleText; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
                                     text: "Coins come from a mint. Add one you trust, then top it up with a Lightning payment or receive a token someone sends you. An app that asks to spend can also add its mint for you when you allow it." }
                         RowLayout {
                             LogosButton { text: "Add a mint"; variant: LogosButton.Variant.Primary; onClicked: tabs.currentIndex = 5 }
@@ -330,20 +340,21 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Where your coins are"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; text: "Where your coins are"; font.weight: Theme.typography.weightBold }
                         Repeater {
                             model: root.accounts()
                             delegate: RowLayout {
                                 Layout.fillWidth: true; spacing: Theme.spacing.small
                                 ColumnLayout {
                                     Layout.fillWidth: true; spacing: 0
-                                    LogosText { text: modelData.name; font.weight: Theme.typography.weightMedium; elide: Text.ElideRight; Layout.fillWidth: true }
-                                    LogosText { text: root.shortUrl(modelData.mint); color: root.cTert; font.pixelSize: Theme.typography.secondaryText; font.family: Theme.typography.mono; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                                    LogosText { textFormat: Text.PlainText; text: modelData.name; font.weight: Theme.typography.weightMedium; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    LogosText { textFormat: Text.PlainText; text: root.shortUrl(modelData.mint); color: root.cTert; font.pixelSize: Theme.typography.secondaryText; font.family: Theme.typography.mono; elide: Text.ElideMiddle; Layout.fillWidth: true }
                                 }
-                                LogosText { text: root.amountText(modelData.amount, modelData.unit); color: modelData.amount > 0 ? root.cText : root.cTert }
+                                LogosText { textFormat: Text.PlainText; text: root.amountText(modelData.amount, modelData.unit); color: modelData.amount > 0 ? root.cText : root.cTert }
                             }
                         }
                         LogosText {
+                            textFormat: Text.PlainText
                             visible: root.pendingOut().length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap
                             color: root.cTert; font.pixelSize: Theme.typography.secondaryText
                             text: "Out with apps right now: " + root.pendingOut().map(function (p) { return root.amountText(p.amount, p.unit) + " (" + p.app + ")" }).join(", ") + ". Change comes back once each answer is paid."
@@ -359,7 +370,7 @@ Item {
                         spacing: Theme.spacing.small
                         RowLayout {
                             Layout.fillWidth: true
-                            LogosText { text: "Apps that can spend"; font.weight: Theme.typography.weightBold; Layout.fillWidth: true }
+                            LogosText { textFormat: Text.PlainText; text: "Apps that can spend"; font.weight: Theme.typography.weightBold; Layout.fillWidth: true }
                             LogosButton { text: "Manage"; compact: true; onClicked: tabs.currentIndex = 4 }
                         }
                         Repeater {
@@ -377,7 +388,7 @@ Item {
                         spacing: Theme.spacing.small
                         RowLayout {
                             Layout.fillWidth: true
-                            LogosText { text: "Latest"; font.weight: Theme.typography.weightBold; Layout.fillWidth: true }
+                            LogosText { textFormat: Text.PlainText; text: "Latest"; font.weight: Theme.typography.weightBold; Layout.fillWidth: true }
                             LogosButton { text: "All activity"; compact: true; onClicked: tabs.currentIndex = 3 }
                         }
                         Repeater {
@@ -402,12 +413,12 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Top up with Lightning"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Top up with Lightning"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "Pay the mint's Lightning invoice from any Lightning wallet; the mint then gives you coins for the same amount." }
-                        LogosText { visible: root.satMints().length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cWarn
+                        LogosText { textFormat: Text.PlainText; visible: root.satMints().length === 0; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cWarn
                                     text: "None of your mints takes Lightning (sats). Add one under Mints, or allow an app that names one." }
-                        LogosText { visible: root.satMints().length > 0; text: "Mint"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; visible: root.satMints().length > 0; text: "Mint"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosComboBox {
                             id: topMint
                             visible: root.satMints().length > 0
@@ -416,7 +427,7 @@ Item {
                             onActivated: function (i) { root.pickTop = root.satMints()[i] ? root.satMints()[i].url : "" }
                             onModelChanged: root.keepPick(topMint, root.satMints().map(function (m) { return m.url }), root.pickTop)
                         }
-                        LogosText { visible: root.satMints().length > 0; text: "Amount (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; visible: root.satMints().length > 0; text: "Amount (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         RowLayout {
                             visible: root.satMints().length > 0
                             Layout.fillWidth: true; spacing: Theme.spacing.small
@@ -448,10 +459,10 @@ Item {
                             visible: root.invoice !== ""
                             Layout.fillWidth: true; spacing: Theme.spacing.small
                             QrMatrix { Layout.alignment: Qt.AlignHCenter; text: root.invoice.toUpperCase() }
-                            LogosText { Layout.alignment: Qt.AlignHCenter; text: "Pay " + root.amountText(root.invoiceAmount, "sat") + " with any Lightning wallet"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                            LogosText { textFormat: Text.PlainText; Layout.alignment: Qt.AlignHCenter; text: "Pay " + root.amountText(root.invoiceAmount, "sat") + " with any Lightning wallet"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: Theme.spacing.small
-                                LogosText { Layout.fillWidth: true; text: root.invoice; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle }
+                                LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.invoice; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle }
                                 LogosCopyButton { value: root.invoice; onCopied: root.notify("Invoice copied", "") }
                             }
                             LogosButton {
@@ -473,8 +484,8 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Receive an e-cash token"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Receive an e-cash token"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "Paste a Cashu token (cashuA… or cashuB…). The wallet swaps it at its mint for fresh coins, so whoever sent it can't spend it again. A token from a mint you don't use yet adds that mint." }
                         LogosTextArea { id: recvBox; Layout.fillWidth: true; Layout.preferredHeight: 96; wrapMode: TextArea.WrapAnywhere; placeholderText: "cashuB…" }
                         LogosButton {
@@ -501,18 +512,18 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Send an e-cash token"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Send an e-cash token"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "Makes a token worth exactly the amount. Anyone who gets the token text can claim the coins, like handing over cash." }
-                        LogosText { visible: root.spendable().length === 0; color: root.cWarn; text: "No coins to send yet." }
-                        LogosText { visible: root.spendable().length > 0; text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; visible: root.spendable().length === 0; color: root.cWarn; text: "No coins to send yet." }
+                        LogosText { textFormat: Text.PlainText; visible: root.spendable().length > 0; text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosComboBox {
                             id: sendAcct; visible: root.spendable().length > 0; Layout.fillWidth: true
                             model: root.spendable().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
                             onActivated: function (i) { root.pickSend = root.spendable()[i] ? root.accKey(root.spendable()[i]) : "" }
                             onModelChanged: root.keepPick(sendAcct, root.spendable().map(root.accKey), root.pickSend)
                         }
-                        LogosText { visible: root.spendable().length > 0; text: "Amount"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; visible: root.spendable().length > 0; text: "Amount"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosTextField { id: sendAmt; visible: root.spendable().length > 0; Layout.fillWidth: true; placeholderText: "e.g. 100"; validator: IntValidator { bottom: 1; top: 100000000 } }
                         LogosButton {
                             visible: root.spendable().length > 0
@@ -536,10 +547,10 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Pay a Lightning invoice"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Pay a Lightning invoice"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "The mint pays the invoice for you with your coins. It keeps a little for routing; what it doesn't use comes back." }
-                        LogosText { text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosComboBox {
                             id: payAcct; Layout.fillWidth: true
                             model: root.satAccounts().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
@@ -549,13 +560,14 @@ Item {
                         LogosTextArea { id: payBox; Layout.fillWidth: true; Layout.preferredHeight: 72; wrapMode: TextArea.WrapAnywhere; placeholderText: "lnbc…"
                                         onTextChanged: root.payQuote = null }
                         LogosText {
+                            textFormat: Text.PlainText
                             visible: root.payQuote !== null; Layout.fillWidth: true; wrapMode: Text.Wrap
-                            text: root.payQuote ? "Pays " + root.amountText(root.payQuote.amount, "sat") + ", plus up to " + root.amountText(root.payQuote.feeReserve, "sat") + " for routing." : ""
+                            text: root.payQuote ? "Pays " + root.amountText(root.payQuote.amount, "sat") + " from " + root.mintName(root.payQuote.mint) + ", plus up to " + root.amountText(root.payQuote.feeReserve, "sat") + " for routing" + (root.payQuote.inputFee ? " and " + root.amountText(root.payQuote.inputFee, "sat") + " mint fee" : "") + "." : ""
                         }
                         LogosButton {
                             Layout.fillWidth: true; variant: LogosButton.Variant.Primary
                             enabled: root.payStep === "" && payAcct.currentIndex >= 0 && payBox.text.trim().length > 20 && !root.busy()
-                            text: root.payStep === "quote" ? "Asking the mint…" : root.payStep === "pay" ? "Paying…" : root.payQuote ? "Pay " + root.amountText(root.payQuote.amount + root.payQuote.feeReserve, "sat") + " at most" : "Check the cost"
+                            text: root.payStep === "quote" ? "Asking the mint…" : root.payStep === "pay" ? "Paying…" : root.payQuote ? "Pay " + root.amountText(root.maxCost(root.payQuote), "sat") + " at most" : "Check the cost"
                             onClicked: {
                                 var a = root.satAccounts()[payAcct.currentIndex]
                                 root.payNote = ""; root.payNoteBad = false
@@ -566,9 +578,10 @@ Item {
                                     })
                                     return
                                 }
+                                // Paid from the mint that was quoted, at most what was shown.
                                 var q = root.payQuote
                                 root.payStep = "pay"
-                                root.call("pay_invoice", [a.mint, "sat", payBox.text.trim(), q.amount + q.feeReserve], function (v) { root.track(v, "Pay", root.payDone, root.payFailed) })
+                                root.call("pay_invoice", [q.mint, "sat", payBox.text.trim(), root.maxCost(q)], function (v) { root.track(v, "Pay", root.payDone, root.payFailed) })
                             }
                         }
                         StatusLine {
@@ -585,23 +598,24 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Move to another mint"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Move to another mint"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "For an app that takes only some mints: the other mint makes an invoice, and this one pays it. The routing fee (usually a sat or two) comes on top, from the mint you move from." }
-                        LogosText { text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosComboBox { id: moveFrom; Layout.fillWidth: true
                                         model: root.satAccounts().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
                                         onActivated: function (i) {
+                                            root.moveQuote = null
                                             root.pickFrom = root.satAccounts()[i] ? root.satAccounts()[i].mint : ""
                                             // "To" still on the mint now picked as "From": move it to another one
                                             var t = root.satMints()[moveTo.currentIndex]
                                             if (t && t.url === root.pickFrom) { for (var k = 0; k < root.satMints().length; k++) if (root.satMints()[k].url !== root.pickFrom) { moveTo.currentIndex = k; root.pickTo = root.satMints()[k].url; break } }
                                         }
                                         onModelChanged: root.keepPick(moveFrom, root.satAccounts().map(function (a) { return a.mint }), root.pickFrom) }
-                        LogosText { text: "To"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosText { textFormat: Text.PlainText; text: "To"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosComboBox { id: moveTo; Layout.fillWidth: true
                                         model: root.satMints().map(function (m) { return (m.name || root.shortUrl(m.url)) + "  ·  " + root.amountText((m.balances || {}).sat || 0, "sat") })
-                                        onActivated: function (i) { root.pickTo = root.satMints()[i] ? root.satMints()[i].url : "" }
+                                        onActivated: function (i) { root.moveQuote = null; root.pickTo = root.satMints()[i] ? root.satMints()[i].url : "" }
                                         // nothing picked yet: the first mint that isn't the one moved from
                                         onModelChanged: {
                                             var urls = root.satMints().map(function (m) { return m.url })
@@ -610,24 +624,39 @@ Item {
                                             var other = -1; for (var k = 0; k < urls.length; k++) if (urls[k] !== from) { other = k; break }
                                             root.keepPick(moveTo, urls, root.pickTo, other)
                                         } }
-                        LogosText { text: "Amount to arrive (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
-                        LogosTextField { id: moveAmt; Layout.fillWidth: true; placeholderText: "e.g. 500"; validator: IntValidator { bottom: 1; top: 100000000 } }
+                        LogosText { textFormat: Text.PlainText; text: "Amount to arrive (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosTextField { id: moveAmt; Layout.fillWidth: true; placeholderText: "e.g. 500"; validator: IntValidator { bottom: 1; top: 100000000 }
+                                          onTextChanged: root.moveQuote = null }
+                        LogosText {
+                            textFormat: Text.PlainText
+                            visible: root.moveQuote !== null; Layout.fillWidth: true; wrapMode: Text.Wrap
+                            text: root.moveQuote ? root.amountText(root.moveQuote.amount, "sat") + " arrive at " + root.mintName(root.moveQuote.to) + ". From " + root.mintName(root.moveQuote.mint) + " it costs at most " + root.amountText(root.maxCost(root.moveQuote), "sat") + " (routing " + root.amountText(root.moveQuote.feeReserve, "sat") + (root.moveQuote.inputFee ? ", mint fee " + root.amountText(root.moveQuote.inputFee, "sat") : "") + "); what routing doesn't use comes back." : ""
+                        }
                         LogosButton {
                             Layout.fillWidth: true; variant: LogosButton.Variant.Primary
                             readonly property string fromUrl: moveFrom.currentIndex >= 0 && root.satAccounts()[moveFrom.currentIndex] ? root.satAccounts()[moveFrom.currentIndex].mint : ""
                             readonly property string toUrl: moveTo.currentIndex >= 0 && root.satMints()[moveTo.currentIndex] ? root.satMints()[moveTo.currentIndex].url : ""
                             enabled: !root.moving && !root.busy() && fromUrl !== "" && toUrl !== "" && fromUrl !== toUrl && Number(moveAmt.text) > 0
-                            text: root.moving ? "Moving…" : fromUrl !== "" && fromUrl === toUrl ? "Pick two different mints" : "Move"
+                            text: root.moving ? (root.moveQuote ? "Moving…" : "Asking both mints…") : fromUrl !== "" && fromUrl === toUrl ? "Pick two different mints"
+                                  : root.moveQuote ? "Move, " + root.amountText(root.maxCost(root.moveQuote), "sat") + " at most" : "Check the cost"
                             onClicked: {
+                                var failed = function (e) { root.moving = false; root.moveNote = e; root.moveNoteBad = !root.later(e) }
                                 root.moving = true; root.moveNote = ""; root.moveNoteBad = false
-                                root.call("move_sats", [fromUrl, toUrl, "sat", Math.floor(Number(moveAmt.text))], function (v) {
-                                    root.track(v, "Move", root.moveDone, function (e) { root.moving = false; root.moveNote = e; root.moveNoteBad = true })
-                                })
+                                var q = root.moveQuote
+                                if (!q) {
+                                    // Step one: the other mint's invoice and what paying it costs, shown before anything is paid.
+                                    root.call("quote_move", [fromUrl, toUrl, "sat", Math.floor(Number(moveAmt.text))], function (v) {
+                                        root.track(v, "Move", function (r) { root.moving = false; root.moveQuote = r }, failed)
+                                    })
+                                    return
+                                }
+                                // Step two: from the mint quoted, at most what was shown.
+                                root.call("confirm_move", [q.operation, q.mint, root.maxCost(q)], function (v) { root.track(v, "Move", root.moveDone, failed) })
                             }
                         }
                         StatusLine {
                             busy: root.moving
-                            text: root.moving ? "Getting an invoice from the other mint, then paying it from this one. Through Tor and Lightning this can take a minute or two." : root.moveNote
+                            text: root.moving ? (root.moveQuote ? "Paying the other mint's invoice from this one. Through Tor and Lightning this can take a minute or two." : "Getting an invoice from the other mint and the cost from this one…") : root.moveNote
                             color: root.moving ? root.cSec : (root.moveNoteBad ? root.cBad : (root.moveNote.indexOf("Done") === 0 ? root.cGood : root.cWarn))
                         }
                     }
@@ -638,14 +667,14 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Your token: " + root.sentWhat; font.weight: Theme.typography.weightBold; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                        LogosText { textFormat: Text.PlainText; text: "Your token: " + root.sentWhat; font.weight: Theme.typography.weightBold; wrapMode: Text.Wrap; Layout.fillWidth: true }
                         QrMatrix { Layout.alignment: Qt.AlignHCenter; text: root.sentToken }
                         RowLayout {
                             Layout.fillWidth: true; spacing: Theme.spacing.small
-                            LogosText { Layout.fillWidth: true; text: root.sentToken; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle }
+                            LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; text: root.sentToken; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle }
                             LogosCopyButton { value: root.sentToken; onCopied: root.notify("Token copied", "Send it to whoever should get the coins.") }
                         }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "Anyone with this token can claim the coins. Keep it until you've passed it on; once it's gone, it can't be taken back here." }
                         LogosButton { Layout.fillWidth: true; text: "Done"; onClicked: { root.sentToken = ""; root.sentWhat = "" } }
                     }
@@ -658,13 +687,14 @@ Item {
                     model: root.st.operations || []
                     delegate: LogosNotice {
                         Layout.fillWidth: true; severity: LogosNotice.Warning
-                        title: "Waiting: " + modelData.kind + " " + root.amountText(modelData.amount, modelData.unit) + " at " + root.mintName(modelData.mint)
-                        message: (modelData.error ? modelData.error + " · " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
+                        title: root.safe("Waiting: " + modelData.kind + " " + root.amountText(modelData.amount, modelData.unit) + " at " + root.mintName(modelData.mint))
+                        message: (modelData.error ? root.safe(modelData.error) + " · " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
                         actions: [ LogosButton { text: "Check now"; compact: true; enabled: !root.busy()
-                                                 onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { root.notify(r.state === "pending" ? "Still under way" : "Done", "") }, function (e) { root.notify("Still waiting", e, true) }) }) } ]
+                                                 onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { r.state === "pending" ? root.notify("Still under way", "The wallet keeps checking.", "wait") : root.notify("Done", "") }, function (e) { root.notify("Still waiting", e, root.later(e) ? "wait" : true) }) }) } ]
                     }
                 }
                 LogosText {
+                    textFormat: Text.PlainText
                     visible: root.loaded && (root.st.history || []).length === 0
                     Layout.alignment: Qt.AlignHCenter; Layout.topMargin: Theme.spacing.xxlarge
                     color: root.cSec; text: "Nothing yet"
@@ -680,7 +710,7 @@ Item {
 
             // ── Apps (grants) ──
             Page {
-                LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
+                LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec
                             text: "Apps never see your balance. An app can spend only what you allow here: from one mint, up to a limit per period. Revoke it any time." }
                 Repeater {
                     model: root.pendingGrants()
@@ -689,14 +719,14 @@ Item {
                         borderColor: root.cWarn
                         contentItem: ColumnLayout {
                             spacing: Theme.spacing.small
-                            LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: Theme.typography.subtitleText; font.weight: Theme.typography.weightBold
+                            LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: Theme.typography.subtitleText; font.weight: Theme.typography.weightBold
                                         text: modelData.app + " asks to spend up to " + root.amountText(modelData.limit, modelData.unit) + " " + root.periodText(modelData.period) }
-                            LogosText { visible: !!modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; text: "In its words: “" + modelData.reason + "”" }
-                            LogosText { visible: root.grantChoices(modelData).length < 2; color: root.cSec; text: "From " + root.mintName(modelData.mint) }
+                            LogosText { textFormat: Text.PlainText; visible: !!modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; text: "In its words: “" + modelData.reason + "”" }
+                            LogosText { textFormat: Text.PlainText; visible: root.grantChoices(modelData).length < 2; color: root.cSec; text: "From " + root.mintName(modelData.mint) }
                             ColumnLayout {
                                 visible: root.grantChoices(modelData).length > 1
                                 Layout.fillWidth: true; spacing: Theme.spacing.tiny
-                                LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                             text: "It can be paid from any of these mints. Pick one where you have coins: it will only ever spend from that one." }
                                 LogosComboBox {
                                     readonly property var cs: root.grantChoices(modelData)
@@ -733,25 +763,27 @@ Item {
                                 Layout.fillWidth: true
                                 ColumnLayout {
                                     Layout.fillWidth: true; spacing: 0
-                                    LogosText { text: modelData.app; font.weight: Theme.typography.weightBold }
-                                    LogosText { text: "Pays from " + root.mintName(modelData.mint); color: root.cSec; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideRight; Layout.fillWidth: true }
+                                    LogosText { textFormat: Text.PlainText; text: modelData.app; font.weight: Theme.typography.weightBold }
+                                    LogosText { textFormat: Text.PlainText; text: "Pays from " + root.mintName(modelData.mint); color: root.cSec; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideRight; Layout.fillWidth: true }
                                 }
                                 LogosButton { text: "Revoke"; compact: true; onClicked: root.call("decide_grant", [modelData.id, "revoke"], function () { root.notify(modelData.app + " can no longer spend", ""); root.refresh() }) }
                             }
                             GrantMeter { grant: modelData; showName: false }
-                            LogosText { visible: !!modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cTert; font.pixelSize: Theme.typography.secondaryText; text: "“" + modelData.reason + "”" }
+                            LogosText { textFormat: Text.PlainText; visible: !!modelData.reason; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cTert; font.pixelSize: Theme.typography.secondaryText; text: "“" + modelData.reason + "”" }
                         }
                     }
                 }
                 LogosText {
+                    textFormat: Text.PlainText
                     visible: root.loaded && (root.st.grants || []).length === 0
                     Layout.alignment: Qt.AlignHCenter; Layout.topMargin: Theme.spacing.xxlarge
                     color: root.cSec; text: "No app has asked yet"
                 }
-                LogosText { visible: root.pastGrants().length > 0; text: "Ended"; color: root.cSec; font.weight: Theme.typography.weightBold; Layout.topMargin: Theme.spacing.small }
+                LogosText { textFormat: Text.PlainText; visible: root.pastGrants().length > 0; text: "Ended"; color: root.cSec; font.weight: Theme.typography.weightBold; Layout.topMargin: Theme.spacing.small }
                 Repeater {
                     model: root.pastGrants()
                     delegate: LogosText {
+                        textFormat: Text.PlainText
                         Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
                         text: modelData.app + " · " + (modelData.state === "denied" ? "denied" : "revoked") + " · " + root.amountText(modelData.limit, modelData.unit) + " " + root.periodText(modelData.period) + " · " + root.mintName(modelData.mint)
                     }
@@ -764,8 +796,8 @@ Item {
                     Layout.fillWidth: true
                     contentItem: ColumnLayout {
                         spacing: Theme.spacing.small
-                        LogosText { text: "Add a mint"; font.weight: Theme.typography.weightBold }
-                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                        LogosText { textFormat: Text.PlainText; text: "Add a mint"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                     text: "A mint holds the value behind your coins and can stop at any time: only add mints you trust, and keep small amounts. The wallet reaches mints over Tor, so they don't see your IP address (https, or an .onion address). A direct connection is only for a mint on this computer or your local network." }
                         LogosTextField { id: mintUrl; Layout.fillWidth: true; placeholderText: "https://mint.example  or  http://….onion" }
                         RowLayout {
@@ -789,18 +821,19 @@ Item {
                             spacing: Theme.spacing.tiny
                             RowLayout {
                                 Layout.fillWidth: true; spacing: Theme.spacing.small
-                                LogosText { text: modelData.name || root.shortUrl(modelData.url); font.weight: Theme.typography.weightBold; Layout.fillWidth: true; elide: Text.ElideRight }
+                                LogosText { textFormat: Text.PlainText; text: modelData.name || root.shortUrl(modelData.url); font.weight: Theme.typography.weightBold; Layout.fillWidth: true; elide: Text.ElideRight }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
                                 LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { if (!v || !v.ok) root.notify("Couldn't remove it", v && v.error || "failed", true); root.refresh() }) }
                             }
-                            LogosText { text: modelData.url; color: root.cTert; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle; Layout.fillWidth: true }
+                            LogosText { textFormat: Text.PlainText; text: modelData.url; color: root.cTert; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle; Layout.fillWidth: true }
                             LogosText {
+                                textFormat: Text.PlainText
                                 color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                 text: (modelData.units || []).map(function (u) { return root.amountText((modelData.balances || {})[u] || 0, u) }).join("  ·  ") + "  ·  " + modelData.coins + (modelData.coins === 1 ? " coin" : " coins")
                             }
                             Repeater {
                                 model: modelData.pending || []
-                                delegate: LogosText { color: root.cTert; font.pixelSize: Theme.typography.secondaryText
+                                delegate: LogosText { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
                                                       text: "Out: " + root.amountText(modelData.amount, modelData.unit) + " with " + modelData.app + ", " + root.ago(modelData.at) }
                             }
                         }
@@ -862,7 +895,7 @@ Item {
         Layout.fillWidth: true
         spacing: Theme.spacing.small
         LogosSpinner { visible: parent.busy; running: visible; Layout.preferredWidth: Theme.size.iconSmall; Layout.preferredHeight: Theme.size.iconSmall }
-        LogosText { id: line; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: Theme.typography.secondaryText }
+        LogosText { textFormat: Text.PlainText; id: line; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: Theme.typography.secondaryText }
     }
 
     // One activity entry: what happened, where, when, and the amount (green when it came in).
@@ -872,10 +905,11 @@ Item {
         spacing: Theme.spacing.small
         ColumnLayout {
             Layout.fillWidth: true; spacing: 0
-            LogosText { text: root.kindText(item); font.weight: Theme.typography.weightMedium; elide: Text.ElideRight; Layout.fillWidth: true }
-            LogosText { text: root.mintName(item.mint) + "  ·  " + root.ago(item.at); color: root.cTert; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideRight; Layout.fillWidth: true }
+            LogosText { textFormat: Text.PlainText; text: root.kindText(item); font.weight: Theme.typography.weightMedium; elide: Text.ElideRight; Layout.fillWidth: true }
+            LogosText { textFormat: Text.PlainText; text: root.mintName(item.mint) + "  ·  " + root.ago(item.at); color: root.cTert; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideRight; Layout.fillWidth: true }
         }
         LogosText {
+            textFormat: Text.PlainText
             text: (root.isOut(item.kind) ? "−" : "+") + root.amountText(item.amount, item.unit)
             color: root.isOut(item.kind) ? root.cText : root.cGood
             font.weight: Theme.typography.weightMedium
@@ -891,11 +925,11 @@ Item {
         spacing: Theme.spacing.tiny
         RowLayout {
             Layout.fillWidth: true
-            LogosText { visible: showName; text: grant.app || ""; font.weight: Theme.typography.weightMedium; Layout.fillWidth: true; elide: Text.ElideRight }
-            LogosText { Layout.fillWidth: !showName; text: root.amountText(grant.spent, grant.unit) + " of " + root.amountText(grant.limit, grant.unit) + " " + root.periodNow(grant.period); color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+            LogosText { textFormat: Text.PlainText; visible: showName; text: grant.app || ""; font.weight: Theme.typography.weightMedium; Layout.fillWidth: true; elide: Text.ElideRight }
+            LogosText { textFormat: Text.PlainText; Layout.fillWidth: !showName; text: root.amountText(grant.spent, grant.unit) + " of " + root.amountText(grant.limit, grant.unit) + " " + root.periodNow(grant.period); color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
         }
         LogosProgressBar { Layout.fillWidth: true; value: used; fillColor: used > 0.9 ? root.cWarn : Theme.palette.primary }
-        LogosText { visible: root.resetText(grant.period) !== ""; text: "Limit " + root.resetText(grant.period); color: root.cTert; font.pixelSize: Theme.typography.secondaryText }
+        LogosText { textFormat: Text.PlainText; visible: root.resetText(grant.period) !== ""; text: "Limit " + root.resetText(grant.period); color: root.cTert; font.pixelSize: Theme.typography.secondaryText }
     }
 
     // A QR code for an invoice or a token: dark runs drawn as rectangles (no Canvas or images in a view).

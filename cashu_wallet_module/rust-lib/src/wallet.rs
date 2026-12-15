@@ -95,6 +95,13 @@ pub enum OpKind {
         request: Option<String>,
         extra: Value,
         expiry: Option<u64>,
+        /// Paid by a melt at another mint (moving sats): the coins are owed, so the wallet keeps
+        /// asking for them by itself (CW-3).
+        #[serde(default)]
+        paid: bool,
+        /// The invoice of a move: nobody else pays it, so if the move never happens it's dropped.
+        #[serde(default)]
+        target: bool,
     },
     Swap {
         inputs: Vec<Proof>,
@@ -152,6 +159,9 @@ pub struct State {
     pub ops: Vec<Op>,
     pub grants: Vec<Grant>,
     pub history: VecDeque<HistoryItem>,
+    /// Invoices this wallet paid (sha256), so the same one isn't paid twice.
+    #[serde(default)]
+    pub paid_invoices: VecDeque<String>,
 }
 
 const HISTORY: usize = 300;
@@ -232,7 +242,7 @@ pub fn pick(proofs: &[Proof], amount: u64) -> Option<Vec<usize>> {
 }
 
 pub fn sum(proofs: &[Proof]) -> u64 {
-    proofs.iter().map(|p| u64::from(p.amount)).sum()
+    proofs.iter().fold(0u64, |a, p| a.saturating_add(u64::from(p.amount)))
 }
 
 /// A mint URL as the wallet keys it: parsed, no trailing slash.
@@ -259,6 +269,51 @@ pub fn check_route(url: &str, route: Route) -> Result<(), String> {
     }
 }
 
+/// The host of a mint URL, lowercased, without brackets, port or path.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let hostport = rest.split(['/', '?', '#']).next()?;
+    if hostport.contains('@') {
+        return None;
+    }
+    let host = if let Some(h) = hostport.strip_prefix('[') { h.split(']').next()? } else { hostport.rsplit_once(':').map_or(hostport, |(h, _)| h) };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// The route for a mint the wallet adds by itself (a received token's mint, an approved grant's
+/// mint, an app's mint request): Tor only, and never a name or address that stands for this
+/// computer or a local network. A mint there is added only by hand, by the user (CW-1).
+pub fn auto_route(url: &str) -> Result<Route, String> {
+    let refuse = || format!("{url} isn't one of your mints yet. Add it by hand in Mints if you trust it (a mint on this computer or the local network is never added by itself)");
+    check_route(url, Route::Tor).map_err(|_| refuse())?;
+    let host = url_host(url).ok_or_else(refuse)?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let odd = match ip {
+            std::net::IpAddr::V4(v) => v.is_unspecified() || v.is_broadcast() || v.is_multicast() || v.is_documentation() || v.octets()[0] == 0,
+            std::net::IpAddr::V6(v) => v.is_unspecified() || v.is_multicast() || v.to_ipv4_mapped().is_some(),
+        };
+        if odd || crate::http::is_local(&ip) {
+            return Err(refuse());
+        }
+    }
+    let local_names = [".localhost", ".local", ".internal", ".lan", ".home", ".home.arpa", ".intranet", ".corp", ".private"];
+    if host == "localhost" || !host.contains('.') || local_names.iter().any(|n| host.ends_with(n)) {
+        return Err(refuse());
+    }
+    Ok(Route::Tor)
+}
+
+/// The most a keyset may charge per coin spent (parts per thousand of the smallest unit):
+/// 10 units a coin. More is a broken or hostile mint (CW-6).
+pub const MAX_FEE_PPK: u64 = 10_000;
+
+fn sane_keysets(keysets: &[KeySetInfo]) -> Result<(), String> {
+    if keysets.iter().any(|k| k.input_fee_ppk > MAX_FEE_PPK) {
+        return Err("the mint asks an unreasonable fee per coin; not using it".into());
+    }
+    Ok(())
+}
+
 /// Token text: cashuB, without the DLEQ proofs (they carry our blinding factor).
 pub fn encode(url: &str, unit: &str, proofs: &[Proof]) -> Result<String, String> {
     let proofs = proofs
@@ -275,8 +330,83 @@ pub fn encode(url: &str, unit: &str, proofs: &[Proof]) -> Result<String, String>
 }
 
 fn fee(keysets: &[KeySetInfo], proofs: &[Proof]) -> u64 {
-    let ppk: u64 = proofs.iter().map(|p| keysets.iter().find(|k| k.id == p.keyset_id).map_or(0, |k| k.input_fee_ppk)).sum();
+    let ppk = proofs.iter().fold(0u64, |a, p| a.saturating_add(keysets.iter().find(|k| k.id == p.keyset_id).map_or(0, |k| k.input_fee_ppk.min(MAX_FEE_PPK))));
     ppk.div_ceil(1000)
+}
+
+/// Makes the directory entry of `file` durable.
+fn sync_dir(file: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(dir) = file.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// The wallet's coins are bearer secrets: its directory is 0700 and its files 0600, owned by
+/// this user. A looser mode (a restored backup, an older version) is tightened; a file owned by
+/// somebody else is refused (CW-5).
+fn private_modes(file: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = my_uid();
+        let tighten = |p: &std::path::Path, mode: u32| -> std::io::Result<()> {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        return Err(std::io::Error::other("is a symbolic link"));
+                    }
+                    if uid.is_some_and(|u| m.uid() != u) {
+                        return Err(std::io::Error::other("belongs to another user"));
+                    }
+                    if m.permissions().mode() & 0o777 != mode {
+                        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))?;
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        if let Some(dir) = file.parent() {
+            tighten(dir, 0o700)?;
+        }
+        tighten(file, 0o600)?;
+        tighten(&file.with_extension("tmp"), 0o600)?;
+    }
+    Ok(())
+}
+
+/// This process's user id, read without libc (Linux; elsewhere the owner isn't checked).
+#[cfg(unix)]
+fn my_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+/// A second run of an operation that another run already finished.
+pub const ALREADY_DONE: &str = "this was already finished";
+
+fn invoice_hash(invoice: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(invoice.as_bytes()))
+}
+
+/// Why this invoice can't be paid again, if it can't (UX: a second press, a retry).
+fn invoice_used(s: &State, invoice: &str) -> Option<String> {
+    if s.ops.iter().any(|o| matches!(&o.kind, OpKind::Melt { invoice: i, .. } if i == invoice)) {
+        return Some("this invoice is already being paid (see Activity)".into());
+    }
+    let h = invoice_hash(invoice);
+    s.paid_invoices.iter().any(|x| *x == h).then(|| "this invoice was already paid from this wallet".into())
+}
+
+const RUN_AFTER: &str = "_runAfter";
+
+/// A mint's own refusal (4xx): nothing it was asked happened.
+fn refused(err: &str) -> bool {
+    err.starts_with("the mint refused (4")
 }
 
 pub type Notify = Arc<dyn Fn(&str) + Send + Sync>;
@@ -294,10 +424,22 @@ pub struct Wallet {
 impl Wallet {
     /// Opens the wallet kept in `file` (0600), or a new one.
     pub fn open(file: PathBuf, tor: Arc<dyn Http>, direct: Arc<dyn Http>, notify: Notify) -> Result<Wallet, String> {
-        let s = match std::fs::read(&file) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("wallet file {}: {e}", file.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State { version: 1, ..Default::default() },
-            Err(e) => return Err(format!("wallet file {}: {e}", file.display())),
+        let shown = |e: &dyn std::fmt::Display| format!("wallet file {}: {e}", file.display());
+        private_modes(&file).map_err(|e| shown(&e))?;
+        // A save that wrote its whole new state but crashed before (or while) renaming it into
+        // place: that state was written before any mint call it led to, so it wins (CW-2). A
+        // torn one doesn't parse and is ignored.
+        let tmp = file.with_extension("tmp");
+        let newer = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
+        let s = match (newer, std::fs::read(&file)) {
+            (Some(n), _) => {
+                std::fs::rename(&tmp, &file).and_then(|_| sync_dir(&file)).map_err(|e| shown(&e))?;
+                eprintln!("[cashu] recovered the wallet state of an interrupted save");
+                n
+            }
+            (None, Ok(b)) => serde_json::from_slice(&b).map_err(|e| shown(&e))?,
+            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => State { version: 1, ..Default::default() },
+            (None, Err(e)) => return Err(shown(&e)),
         };
         Ok(Wallet { file, s: Mutex::new(s), tor, direct, notify, busy: Mutex::new(BTreeMap::new()) })
     }
@@ -319,7 +461,9 @@ impl Wallet {
             let mut f = o.open(&tmp).map_err(|e| e.to_string())?;
             f.write_all(&bytes).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
         }
-        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())
+        std::fs::rename(&tmp, &self.file).map_err(|e| e.to_string())?;
+        // The rename is durable only once the directory is (CW-2).
+        sync_dir(&self.file).map_err(|e| e.to_string())
     }
 
     /// Changes the state and writes it down before anybody sees the change.
@@ -367,6 +511,7 @@ impl Wallet {
         let c = MintClient::new(self.http(route), &url, &random_id());
         let info = c.info().ok();
         let keysets = c.keysets()?;
+        sane_keysets(&keysets)?;
         // Shown to the user: plain printable text only (no markup, no control or bidi characters).
         let name = info
             .as_ref()
@@ -423,6 +568,7 @@ impl Wallet {
         let mut keysets = e.keysets.clone();
         if need.iter().any(|id| !keysets.iter().any(|k| k.id.to_string() == *id)) || keysets.is_empty() {
             keysets = c.keysets()?;
+            sane_keysets(&keysets)?;
         }
         let mut fetched = BTreeMap::new();
         for id in need {
@@ -512,6 +658,10 @@ impl Wallet {
         let op2 = op.clone();
         let tok = token.clone();
         self.change(move |s| {
+            // Another run of this operation finished it first: its coins are in already (W1).
+            if !s.ops.iter().any(|o| o.id == op2.id) {
+                return Err(ALREADY_DONE.into());
+            }
             s.ops.retain(|o| o.id != op2.id);
             let e = s.mints.get_mut(&op2.mint).ok_or("unknown mint")?;
             e.proofs.extend(keep);
@@ -588,9 +738,29 @@ impl Wallet {
 
     /// Runs (or resumes) one written-down operation until it is done or must wait.
     pub fn run(&self, op_id: &str) -> Result<Value, String> {
-        let op = self.read(|s| s.ops.iter().find(|o| o.id == op_id).cloned()).ok_or("no such operation")?;
-        let guard = self.mint_lock(&op.mint);
+        let mint = self.read(|s| s.ops.iter().find(|o| o.id == op_id).map(|o| o.mint.clone())).ok_or("no such operation")?;
+        let guard = self.mint_lock(&mint);
         let _g = guard.lock().unwrap();
+        // Read under the lock: a run that held it before may have finished it (W1).
+        let op = self.read(|s| s.ops.iter().find(|o| o.id == op_id).cloned()).ok_or(ALREADY_DONE)?;
+        let r = self.run_locked(&op);
+        drop(_g);
+        let mut r = r;
+        // A paid move: now the other mint's coins.
+        if let Ok(v) = &mut r {
+            if let Some(m) = v.as_object_mut().and_then(|o| o.remove(RUN_AFTER)).and_then(|m| m.as_str().map(str::to_string)) {
+                match self.run(&m) {
+                    Ok(x) => v["minted"] = x,
+                    Err(e) => v["mintError"] = e.into(),
+                }
+            }
+        }
+        r
+    }
+
+    fn run_locked(&self, op: &Op) -> Result<Value, String> {
+        let op_id = op.id.as_str();
+        let op = op.clone();
         let r = match &op.kind {
             OpKind::Mint { .. } => self.run_mint(&op),
             OpKind::Swap { .. } => self.run_swap(&op),
@@ -636,9 +806,10 @@ impl Wallet {
 
     /// A mint operation's invoice, without waiting for it to be paid: `{ quote, request }`.
     pub fn mint_invoice(&self, op_id: &str) -> Result<Value, String> {
-        let op = self.read(|s| s.ops.iter().find(|o| o.id == op_id).cloned()).ok_or("no such operation")?;
-        let guard = self.mint_lock(&op.mint);
+        let mint = self.read(|s| s.ops.iter().find(|o| o.id == op_id).map(|o| o.mint.clone())).ok_or("no such operation")?;
+        let guard = self.mint_lock(&mint);
         let _g = guard.lock().unwrap();
+        let op = self.read(|s| s.ops.iter().find(|o| o.id == op_id).cloned()).ok_or(ALREADY_DONE)?;
         let e = self.entry(&op.mint)?;
         let c = MintClient::new(self.http(e.route), &op.mint, &op.id);
         let (quote, request) = self.ensure_quote(&op, &c).inspect_err(|e| self.set_error(op_id, e))?;
@@ -790,12 +961,43 @@ impl Wallet {
         if !invoice.starts_with("ln") || invoice.len() > 4096 || !invoice.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err("not a Lightning invoice".into());
         }
+        self.read(|s| invoice_used(s, &invoice)).map_or(Ok(()), Err)?;
         let e = self.entry(&mint)?;
         let c = MintClient::new(self.http(e.route), &mint, &random_id());
         let q = c.melt_quote(&invoice, unit)?;
         let amount = q["amount"].as_u64().ok_or("the mint sent no amount")?;
         q["quote"].as_str().ok_or("the mint sent no quote id")?;
-        Ok(json!({ "quote": q["quote"], "amount": amount, "feeReserve": q["fee_reserve"].as_u64().unwrap_or(0), "expiry": q["expiry"], "invoice": invoice, "mint": mint, "unit": unit }))
+        let reserve = q["fee_reserve"].as_u64().unwrap_or(0);
+        if amount == 0 || amount > MAX_LIMIT {
+            return Err("the invoice must name an amount".into());
+        }
+        // Checked: the reserve comes from the mint (CW-6).
+        let most = amount.checked_add(reserve).filter(|m| *m <= MAX_LIMIT).ok_or("the mint asks an unreasonable routing fee")?;
+        // What the coins themselves cost to spend, so the most shown is the most it can cost (W9).
+        let (_, input_fee) = self.melt_coins(&mint, unit, most)?;
+        Ok(json!({ "quote": q["quote"], "amount": amount, "feeReserve": reserve, "inputFee": input_fee, "maxCost": most + input_fee, "expiry": q["expiry"], "invoice": invoice, "mint": mint, "unit": unit }))
+    }
+
+    /// Coins of `unit` at `mint` covering `most` and their own fee: the coins and that fee.
+    fn melt_coins(&self, mint: &str, unit: &str, most: u64) -> Result<(Vec<Proof>, u64), String> {
+        let e = self.entry(mint)?;
+        let unit_ids: Vec<Id> = e.keysets.iter().filter(|k| k.unit.to_string() == unit).map(|k| k.id).collect();
+        let mine: Vec<Proof> = e.proofs.iter().filter(|p| unit_ids.contains(&p.keyset_id)).cloned().collect();
+        let mut need = most;
+        loop {
+            let short = || format!("not enough at this mint: paying this takes up to {need} {unit}, it holds {}", sum(&mine));
+            let chosen = pick(&mine, need).ok_or_else(short)?;
+            let coins: Vec<Proof> = chosen.iter().map(|&i| mine[i].clone()).collect();
+            let f = fee(&e.keysets, &coins);
+            let want = most.saturating_add(f);
+            if sum(&coins) >= want {
+                return Ok((coins, f));
+            }
+            if want <= need || want > sum(&mine) {
+                return Err(short());
+            }
+            need = want;
+        }
     }
 
     /// Writes down paying `invoice` with coins from `mint`, costing at most `max`: the coins
@@ -806,50 +1008,58 @@ impl Wallet {
         let mint = normalize(mint)?;
         let quote = q["quote"].as_str().unwrap_or_default().to_string();
         let (amount, reserve) = (q["amount"].as_u64().unwrap_or(0), q["feeReserve"].as_u64().unwrap_or(0));
-        if amount == 0 || amount > MAX_LIMIT {
-            return Err("the invoice must name an amount".into());
-        }
-        if amount + reserve > max {
-            return Err(format!("this would cost up to {} {unit} with the routing fee, more than {max}", amount + reserve));
+        let most = amount + reserve; // checked in quote_invoice
+        // A move pays exactly what the other mint is to issue (W8).
+        if let Some(m) = &pays {
+            let want = self.read(|s| s.ops.iter().find(|o| &o.id == m).map(|o| (o.amount, o.unit.clone()))).ok_or("the move's invoice is gone")?;
+            if want != (amount, unit.to_string()) {
+                return Err(format!("the invoice is for {amount} {unit}, the move for {} {}", want.0, want.1));
+            }
         }
         let iso = random_id();
         let keyset = self.active_keyset(&mint, unit, &iso)?;
-        let e = self.entry(&mint)?;
-        let unit_ids: Vec<Id> = e.keysets.iter().filter(|k| k.unit.to_string() == unit).map(|k| k.id).collect();
-        let mine: Vec<Proof> = e.proofs.iter().filter(|p| unit_ids.contains(&p.keyset_id)).cloned().collect();
-        // The coins cover the invoice, the routing reserve, and the mint's fee on the coins themselves.
-        let mut need = amount + reserve;
-        let coins = loop {
-            let short = || format!("not enough at this mint: paying this takes up to {need} {unit}, it holds {}", sum(&mine));
-            let chosen = pick(&mine, need).ok_or_else(short)?;
-            let coins: Vec<Proof> = chosen.iter().map(|&i| mine[i].clone()).collect();
-            let want = amount + reserve + fee(&e.keysets, &coins);
-            if sum(&coins) >= want {
-                break coins;
-            }
-            if want <= need || want > sum(&mine) {
-                return Err(short());
-            }
-            need = want;
-        };
+        let (coins, input_fee) = self.melt_coins(&mint, unit, most)?;
+        // The whole cost, coin fees included, within what the user agreed to: a second quote may
+        // differ from the one shown (W9).
+        let cost = most.saturating_add(input_fee);
+        if cost > max {
+            return Err(format!("this would now cost up to {cost} {unit} with the fees, more than {max} (what was agreed); check the cost again"));
+        }
         // Enough blank outputs to carry back any amount up to what may be left over.
-        let over = sum(&coins).saturating_sub(amount + fee(&e.keysets, &coins));
+        let e = self.entry(&mint)?;
+        let over = sum(&coins).saturating_sub(amount.saturating_add(fee(&e.keysets, &coins)));
         let blanks = (64 - over.leading_zeros()) as usize;
         let mut outputs = Self::outputs(keyset, &vec![1; blanks], false)?;
         outputs.iter_mut().for_each(|o| o.blank = true);
+        let inv = q["invoice"].as_str().unwrap_or_default().to_string();
         let op = Op {
             id: random_id(),
             mint,
             unit: unit.into(),
             amount,
             outputs,
-            kind: OpKind::Melt { invoice: q["invoice"].as_str().unwrap_or_default().into(), quote, reserve, inputs: coins.clone(), pays },
+            kind: OpKind::Melt { invoice: inv.clone(), quote, reserve, inputs: coins.clone(), pays },
             app: USER.into(),
             grant: None,
             created_at: now_ms(),
             error: None,
         };
-        Ok((self.add_op(op, &coins)?, q))
+        let id = op.id.clone();
+        // Written down together with the check, so two payments of one invoice can't both start.
+        self.change(|s| {
+            if let Some(e) = invoice_used(s, &inv) {
+                return Err(e);
+            }
+            let e = s.mints.get_mut(&op.mint).ok_or("unknown mint")?;
+            let ys: Vec<_> = coins.iter().map(|p| p.secret.clone()).collect();
+            if coins.iter().any(|c| !e.proofs.iter().any(|p| p.secret == c.secret)) {
+                return Err("the coins changed meanwhile; try again".into());
+            }
+            e.proofs.retain(|p| !ys.contains(&p.secret));
+            s.ops.push(op.clone());
+            Ok(())
+        })?;
+        Ok((id, q))
     }
 
     fn run_melt(&self, op: &Op) -> Result<Value, String> {
@@ -857,19 +1067,26 @@ impl Wallet {
         let e = self.entry(&op.mint)?;
         let c = MintClient::new(self.http(e.route), &op.mint, &op.id);
         let state = |v: &Value| v["state"].as_str().unwrap_or("").to_ascii_uppercase();
-        // Where it stands first: a resumed payment may be done, or under way.
-        let now = c.melt_quote_state(quote)?;
+        // Where it stands first: a resumed payment may be done, or under way. A mint that no
+        // longer knows the quote is asked about the coins instead (W7).
+        let now = match c.melt_quote_state(quote) {
+            Ok(v) => v,
+            Err(err) if refused(&err) => return self.melt_quote_gone(op, &c, err),
+            Err(err) => return Err(err),
+        };
         let r = match state(&now).as_str() {
             "PAID" => now,
             "PENDING" => return Ok(json!({ "state": "pending" })),
             _ => match c.melt(quote, inputs, Self::blinded(&op.outputs)?) {
                 Ok(v) => v,
-                // Refused, or the answer got lost: the quote says which.
                 Err(err) => match c.melt_quote_state(quote) {
                     Ok(v) if state(&v) == "PAID" => v,
                     Ok(v) if state(&v) == "PENDING" => return Ok(json!({ "state": "pending" })),
-                    Ok(_) => return self.melt_failed(op, &c, err),
-                    Err(_) => return Err(err),
+                    // Refused: nothing was paid, the coins come back.
+                    Ok(_) if refused(&err) => return self.melt_failed(op, &c, err),
+                    // The request may still be on its way (over Tor): the coins stay with the
+                    // payment until a later look shows where it stands (W6).
+                    _ => return Err(format!("{err}; looked at again later")),
                 },
             },
         };
@@ -880,19 +1097,43 @@ impl Wallet {
         }
     }
 
+    /// The mint forgot the quote (purged, expired): the coins tell. Spent means it was paid,
+    /// unspent means it wasn't; held means it still runs.
+    fn melt_quote_gone(&self, op: &Op, c: &MintClient, err: String) -> Result<Value, String> {
+        let OpKind::Melt { inputs, .. } = &op.kind else { unreachable!() };
+        let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
+        let states = c.check_state(ys).map_err(|_| err.clone())?;
+        if states.states.len() == inputs.len() && states.states.iter().all(|s| s.state == cashu::nuts::State::Spent) {
+            return self.finish_melt(op, c, &json!({ "state": "PAID" }));
+        }
+        self.melt_failed(op, c, "the mint no longer knows this payment".into())
+    }
+
     /// The invoice was not paid: the coins go back to the wallet, those still unspent.
     fn melt_failed(&self, op: &Op, c: &MintClient, err: String) -> Result<Value, String> {
         let OpKind::Melt { inputs, .. } = &op.kind else { unreachable!() };
         let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
-        let states = c.check_state(ys.clone()).map_err(|_| err.clone())?;
+        let states = c.check_state(ys.clone()).map_err(|_| format!("{err}; looked at again later"))?;
         if states.states.len() != inputs.len() || states.states.iter().any(|s| s.state == cashu::nuts::State::Pending) {
             return Err(format!("{err}; the coins are still held at the mint, so this is looked at again later"));
         }
         let good: Vec<Proof> = inputs.iter().filter(|p| p.y().ok().is_some_and(|y| states.states.iter().any(|s| s.y == y && s.state == cashu::nuts::State::Unspent))).cloned().collect();
-        let lost = sum(inputs).saturating_sub(sum(&good));
+        let back = sum(&good);
+        let lost = sum(inputs).saturating_sub(back);
         self.drop_op(&op.id, good, None)?;
+        // A move that failed: its invoice at the other mint will never be paid (W5).
+        if let OpKind::Melt { pays: Some(m), .. } = &op.kind {
+            let _ = self.drop_op(m, vec![], None);
+        }
         self.note_loss(op, lost);
-        Err(format!("{err}; the coins are back in the wallet"))
+        // Say what happened to the coins, not what should have (CW-7).
+        Err(if lost == 0 {
+            format!("{err}; the coins are back in the wallet")
+        } else if back == 0 {
+            format!("{err}, but the mint holds all {lost} {} of its coins as spent: they may be lost (see Activity)", op.unit)
+        } else {
+            format!("{err}; {back} {u} came back, {lost} {u} the mint holds as spent may be lost (see Activity)", u = op.unit)
+        })
     }
 
     /// Paid: the change (signatures on our blank outputs, in their order) comes back in.
@@ -900,30 +1141,41 @@ impl Wallet {
         let OpKind::Melt { inputs, pays, .. } = &op.kind else { unreachable!() };
         let mut sigs: Vec<BlindSignature> = serde_json::from_value(r["change"].clone()).unwrap_or_default();
         if sigs.is_empty() && !op.outputs.is_empty() {
-            // The change went with a lost answer: the mint keeps the signatures (NUT-09).
-            if let Ok(rr) = c.restore(Self::blinded(&op.outputs)?) {
-                let by_b: BTreeMap<String, BlindSignature> = rr.outputs.iter().zip(rr.signatures).map(|(o, s)| (o.blinded_secret.to_hex(), s)).collect();
-                sigs = op.outputs.iter().map_while(|o| by_b.get(&o.b).cloned()).collect();
-            }
+            // The change went with a lost answer: the mint keeps the signatures (NUT-09). If it
+            // can't be asked now, the payment (and its blank outputs) stays for later (W2).
+            let rr = c.restore(Self::blinded(&op.outputs)?).map_err(|e| format!("paid, but the change couldn't be fetched yet ({e}); looked at again later"))?;
+            let by_b: BTreeMap<String, BlindSignature> = rr.outputs.iter().zip(rr.signatures).map(|(o, s)| (o.blinded_secret.to_hex(), s)).collect();
+            sigs = op.outputs.iter().map_while(|o| by_b.get(&o.b).cloned()).collect();
         }
         let change = self.unblind_change(&op.mint, &op.outputs, sigs)?;
         let back = sum(&change);
         let cost = sum(inputs).saturating_sub(back);
         let op2 = op.clone();
+        let paid_op = pays.clone();
         self.change(move |s| {
+            if !s.ops.iter().any(|o| o.id == op2.id) {
+                return Err(ALREADY_DONE.into());
+            }
             s.ops.retain(|o| o.id != op2.id);
+            if let Some(OpKind::Mint { paid, .. }) = paid_op.and_then(|m| s.ops.iter_mut().find(|o| o.id == m)).map(|o| &mut o.kind) {
+                *paid = true;
+            }
+            if let OpKind::Melt { invoice, .. } = &op2.kind {
+                s.paid_invoices.push_back(invoice_hash(invoice));
+                while s.paid_invoices.len() > 500 {
+                    s.paid_invoices.pop_front();
+                }
+            }
             let e = s.mints.get_mut(&op2.mint).ok_or("unknown mint")?;
             e.proofs.extend(change);
             Self::history(s, "paid", &op2.mint, &op2.unit, cost, &op2.app);
             Ok(())
         })?;
         let mut v = json!({ "state": "done", "paid": op.amount, "fee": cost.saturating_sub(op.amount), "cost": cost, "preimage": r["payment_preimage"] });
-        // Moving sats: the other mint sees its invoice paid and issues the coins.
+        // Moving sats: the other mint sees its invoice paid and issues the coins. `run` does
+        // that once this mint's lock is released, so two opposite moves can't deadlock (W3).
         if let Some(m) = pays {
-            match self.run(m) {
-                Ok(x) => v["minted"] = x,
-                Err(e) => v["mintError"] = e.into(),
-            }
+            v[RUN_AFTER] = m.clone().into();
         }
         Ok(v)
     }
@@ -953,28 +1205,59 @@ impl Wallet {
 
     /// Moves `amount` from one mint to another: the other mint makes an invoice, this one pays
     /// it. The routing fee comes on top, from `from`. Answers both operations.
-    pub fn prepare_move(&self, from: &str, to: &str, unit: &str, amount: u64) -> Result<(String, String, Value), String> {
+    /// The first step of moving `amount` to another mint: that mint's invoice, and what paying it
+    /// from `from` costs at most (`maxCost`, fees included), to show before anything is paid.
+    /// `operation` is the other mint's operation; `confirm_move` pays it (W8).
+    pub fn quote_move(&self, from: &str, to: &str, unit: &str, amount: u64) -> Result<Value, String> {
         let (from, to) = (normalize(from)?, normalize(to)?);
         if from == to {
             return Err("pick two different mints".into());
         }
+        self.entry(&from)?;
         self.entry(&to)?;
         let (mint_op, _) = self.prepare_mint(&to, "bolt11", unit, amount, USER)?;
-        let inv = match self.mint_invoice(&mint_op) {
-            Ok(v) => v["request"].as_str().map(str::to_string),
-            Err(e) => {
-                let _ = self.drop_op(&mint_op, vec![], None);
-                return Err(format!("{to}: {e}"));
-            }
-        };
-        let Some(inv) = inv else {
+        let fail = |e: String| {
             let _ = self.drop_op(&mint_op, vec![], None);
-            return Err("the receiving mint made no invoice".into());
+            e
         };
-        match self.prepare_melt(&from, unit, &inv, amount.saturating_mul(2).max(amount + 100), Some(mint_op.clone())) {
-            Ok((melt_op, q)) => Ok((melt_op, mint_op, q)),
+        let inv = self.mint_invoice(&mint_op).map_err(|e| fail(format!("{to}: {e}")))?;
+        let inv = inv["request"].as_str().map(str::to_string).ok_or_else(|| fail("the receiving mint made no invoice".into()))?;
+        let _ = self.change(|s| {
+            if let Some(OpKind::Mint { target, .. }) = s.ops.iter_mut().find(|o| o.id == mint_op).map(|o| &mut o.kind) {
+                *target = true;
+            }
+            Ok(())
+        });
+        let mut q = self.quote_invoice(&from, unit, &inv).map_err(fail)?;
+        if q["amount"].as_u64() != Some(amount) {
+            return Err(fail(format!("the receiving mint's invoice is for {} {unit}, not {amount}", q["amount"])));
+        }
+        q["operation"] = mint_op.clone().into();
+        q["to"] = to.into();
+        Ok(q)
+    }
+
+    /// Pays a quoted move: at most `max` (what the user saw) from `from`.
+    pub fn confirm_move(&self, operation: &str, from: &str, max: u64) -> Result<String, String> {
+        let (inv, unit) = self
+            .read(|s| s.ops.iter().find(|o| o.id == operation).and_then(|o| match &o.kind {
+                OpKind::Mint { request: Some(r), target: true, paid: false, .. } => Some((r.clone(), o.unit.clone())),
+                _ => None,
+            }))
+            .ok_or("that move is gone; check the cost again")?;
+        let (melt, _) = self.prepare_melt(from, &unit, &inv, max, Some(operation.to_string()))?;
+        Ok(melt)
+    }
+
+    /// Moving without a shown quote (an older caller): the fees may be at most a few percent.
+    pub fn prepare_move(&self, from: &str, to: &str, unit: &str, amount: u64) -> Result<(String, String, Value), String> {
+        let q = self.quote_move(from, to, unit, amount)?;
+        let op = q["operation"].as_str().unwrap_or_default().to_string();
+        let cap = amount.saturating_add((amount * 3 / 100).max(20));
+        match self.confirm_move(&op, from, cap) {
+            Ok(melt) => Ok((melt, op, q)),
             Err(e) => {
-                let _ = self.drop_op(&mint_op, vec![], None);
+                let _ = self.drop_op(&op, vec![], None);
                 Err(e)
             }
         }
@@ -1008,8 +1291,7 @@ impl Wallet {
             if !allow_new_mint {
                 return Err(format!("this wallet does not use the mint {mint}; add it first"));
             }
-            let route = if check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-            self.add_mint(&mint, route)?;
+            self.add_mint(&mint, auto_route(&mint)?)?;
         }
         let iso = random_id();
         let e = self.entry(&mint)?;
@@ -1064,7 +1346,7 @@ impl Wallet {
             unit: unit.into(),
             amount,
             outputs: Self::outputs(keyset, &split(amount), false)?,
-            kind: OpKind::Mint { method: method.into(), lock: lock.to_secret_hex(), quote: None, request: None, extra: Value::Null, expiry: None },
+            kind: OpKind::Mint { method: method.into(), lock: lock.to_secret_hex(), quote: None, request: None, extra: Value::Null, expiry: None, paid: false, target: false },
             app: app.into(),
             grant: None,
             created_at: now_ms(),
@@ -1334,6 +1616,10 @@ impl Wallet {
             // nobody is coming back for it.
             let stale = now_ms().saturating_sub(3_600_000);
             s.ops.retain(|o| !(matches!(&o.kind, OpKind::Mint { quote: None, .. }) && o.created_at < stale));
+            // A move quoted but never paid: its invoice is ours alone, nobody else pays it.
+            let day = now_ms().saturating_sub(crate::grants::DAY_MS);
+            let paying: Vec<String> = s.ops.iter().filter_map(|o| if let OpKind::Melt { pays: Some(m), .. } = &o.kind { Some(m.clone()) } else { None }).collect();
+            s.ops.retain(|o| !(matches!(&o.kind, OpKind::Mint { target: true, paid: false, .. }) && o.created_at < day && !paying.contains(&o.id)));
             Ok(())
         });
     }
@@ -1401,9 +1687,10 @@ impl Wallet {
     }
 
     /// Operations waiting on a mint that the wallet looks at again by itself: payments under
-    /// way and swaps whose answer got lost (not invoices waiting for somebody to pay them).
+    /// way, swaps whose answer got lost, and coins another mint already paid for (not invoices
+    /// waiting for somebody to pay them).
     pub fn retryable(&self) -> Vec<String> {
-        self.read(|s| s.ops.iter().filter(|o| matches!(&o.kind, OpKind::Melt { .. } | OpKind::Swap { .. })).map(|o| o.id.clone()).collect())
+        self.read(|s| s.ops.iter().filter(|o| matches!(&o.kind, OpKind::Melt { .. } | OpKind::Swap { .. } | OpKind::Mint { paid: true, .. })).map(|o| o.id.clone()).collect())
     }
 
     pub fn op_owner(&self, id: &str) -> Option<String> {
@@ -1467,5 +1754,216 @@ mod tests {
         assert!(check_route("http://mint.example", Route::Tor).is_err());
         assert!(check_route("http://127.0.0.1:3338", Route::Direct).is_ok());
         assert!(check_route("https://mint.example", Route::Direct).is_err());
+    }
+
+    #[test]
+    fn a_mint_is_added_by_itself_only_through_tor_and_never_locally() {
+        for ok in ["https://mint.minibits.cash/Bitcoin", "https://cashu.cz", "http://abcdefghij.onion", "https://mint.example:8443/x"] {
+            assert_eq!(auto_route(ok), Ok(Route::Tor), "{ok}");
+        }
+        for bad in [
+            "http://127.0.0.1:3338", "https://127.0.0.1", "https://localhost", "https://localhost.", "https://foo.localhost",
+            "https://169.254.169.254", "https://10.1.2.3", "https://192.168.1.10:3338", "https://100.64.0.1",
+            "https://[::1]", "https://[fd00::1]:3338", "https://[::ffff:127.0.0.1]", "https://0.0.0.0", "https://mint",
+            "https://printer.local", "https://metadata.google.internal", "https://nas.lan", "https://user@mint.example",
+            "http://mint.example",
+        ] {
+            assert!(auto_route(bad).is_err(), "{bad}");
+        }
+    }
+
+    struct Count(std::sync::Mutex<usize>);
+    impl Http for Count {
+        fn send(&self, _m: &str, _u: &str, _b: Option<&[u8]>, _i: &str) -> Result<(u16, Vec<u8>), String> {
+            *self.0.lock().unwrap() += 1;
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn a_token_from_a_local_mint_is_refused_without_a_request() {
+        let d = tempfile::tempdir().unwrap();
+        let net = Arc::new(Count(std::sync::Mutex::new(0)));
+        let w = Wallet::open(d.path().join("w.json"), net.clone(), net.clone(), Arc::new(|_: &str| {})).unwrap();
+        let p: Proof = serde_json::from_value(json!({ "amount": 8, "id": "009a1f293253e41e", "secret": "s1", "C": G })).unwrap();
+        for mint in ["http://127.0.0.1:3338", "http://169.254.169.254", "http://192.168.1.5:3338"] {
+            let t = encode(mint, "sat", std::slice::from_ref(&p)).unwrap();
+            let e = w.receive(&t, USER, true, "receive", None, None).unwrap_err();
+            assert!(e.contains("Add it by hand"), "{e}");
+        }
+        assert_eq!(*net.0.lock().unwrap(), 0, "no request may reach a local address");
+    }
+
+    const G: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_save_is_recovered_and_modes_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("data");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = dir.join("wallet.json");
+        let open = || Wallet::open(f.clone(), Arc::new(NoNet), Arc::new(NoNet), Arc::new(|_: &str| {})).unwrap();
+        let w = open();
+        w.request_grant("app", "https://cashu.cz", "sat", 10, "day", "x").unwrap();
+        drop(w);
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        // A newer state written in full but never renamed (a crash at the rename) wins.
+        let mut st: State = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        st.grants[0].reason = "newer".into();
+        std::fs::write(dir.join("wallet.tmp"), serde_json::to_vec(&st).unwrap()).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let w = open();
+        assert_eq!(w.read(|s| s.grants[0].reason.clone()), "newer");
+        assert!(!dir.join("wallet.tmp").exists());
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(w);
+        // A torn one (it doesn't parse) is ignored.
+        std::fs::write(dir.join("wallet.tmp"), b"{\"version\":1,\"mi").unwrap();
+        assert_eq!(open().read(|s| s.grants[0].reason.clone()), "newer");
+    }
+
+    #[test]
+    fn a_hostile_fee_neither_overflows_nor_counts_past_the_cap() {
+        let ks: Vec<KeySetInfo> = serde_json::from_value(json!([{ "id": "009a1f293253e41e", "unit": "sat", "active": true, "input_fee_ppk": u64::MAX }])).unwrap();
+        assert!(sane_keysets(&ks).is_err());
+        let p: Proof = serde_json::from_value(json!({ "amount": 8, "id": "009a1f293253e41e", "secret": "s1", "C": G })).unwrap();
+        assert_eq!(fee(&ks, &vec![p.clone(); 3]), 30);
+        let mut big = p.clone();
+        big.amount = cashu::Amount::from(u64::MAX);
+        assert_eq!(sum(&[big.clone(), big]), u64::MAX);
+    }
+
+    #[test]
+    fn a_paid_destination_is_retried_by_itself() {
+        let d = tempfile::tempdir().unwrap();
+        let w = Wallet::open(d.path().join("w.json"), Arc::new(NoNet), Arc::new(NoNet), Arc::new(|_: &str| {})).unwrap();
+        let op = |id: &str, paid: bool| Op {
+            id: id.into(),
+            mint: "https://cashu.cz".into(),
+            unit: "sat".into(),
+            amount: 100,
+            outputs: vec![],
+            kind: OpKind::Mint { method: "bolt11".into(), lock: String::new(), quote: Some("q".into()), request: None, extra: Value::Null, expiry: None, paid, target: false },
+            app: USER.into(),
+            grant: None,
+            created_at: now_ms(),
+            error: None,
+        };
+        w.change(|s| {
+            s.ops.push(op("waiting", false));
+            s.ops.push(op("owed", true));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.retryable(), vec!["owed".to_string()]);
+    }
+
+    /// A mint that says every coin asked about is spent.
+    struct AllSpent;
+    impl Http for AllSpent {
+        fn send(&self, _m: &str, _u: &str, b: Option<&[u8]>, _i: &str) -> Result<(u16, Vec<u8>), String> {
+            let v: Value = serde_json::from_slice(b.unwrap_or_default()).unwrap_or_default();
+            let states: Vec<Value> = v["Ys"].as_array().into_iter().flatten().map(|y| json!({ "Y": y, "state": "SPENT", "witness": null })).collect();
+            Ok((200, serde_json::to_vec(&json!({ "states": states })).unwrap()))
+        }
+    }
+
+    #[test]
+    fn a_failed_payment_whose_coins_were_spent_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let w = Wallet::open(d.path().join("w.json"), Arc::new(AllSpent), Arc::new(AllSpent), Arc::new(|_: &str| {})).unwrap();
+        let p = |s: &str| -> Proof { serde_json::from_value(json!({ "amount": 8, "id": "009a1f293253e41e", "secret": s, "C": G })).unwrap() };
+        let op = Op {
+            id: "m".into(),
+            mint: "https://cashu.cz".into(),
+            unit: "sat".into(),
+            amount: 10,
+            outputs: vec![],
+            kind: OpKind::Melt { invoice: "lnbc".into(), quote: "q".into(), reserve: 2, inputs: vec![p("a"), p("b")], pays: None },
+            app: USER.into(),
+            grant: None,
+            created_at: now_ms(),
+            error: None,
+        };
+        let c = MintClient::new(&AllSpent, "https://cashu.cz", "i");
+        let e = w.melt_failed(&op, &c, "not paid".into()).unwrap_err();
+        assert!(e.contains("may be lost") && !e.contains("are back"), "{e}");
+    }
+
+    fn plain_wallet() -> (tempfile::TempDir, Wallet) {
+        let d = tempfile::tempdir().unwrap();
+        let w = Wallet::open(d.path().join("w.json"), Arc::new(NoNet), Arc::new(NoNet), Arc::new(|_: &str| {})).unwrap();
+        w.change(|s| {
+            s.mints.insert("https://cashu.cz".into(), MintEntry { url: "https://cashu.cz".into(), route: Route::Tor, name: None, keysets: vec![], keys: BTreeMap::new(), proofs: vec![], pending: BTreeMap::new(), added_at: 0 });
+            Ok(())
+        })
+        .unwrap();
+        (d, w)
+    }
+
+    fn op_of(id: &str, kind: OpKind) -> Op {
+        Op { id: id.into(), mint: "https://cashu.cz".into(), unit: "sat".into(), amount: 8, outputs: vec![], kind, app: USER.into(), grant: None, created_at: now_ms(), error: None }
+    }
+
+    #[test]
+    fn an_operation_finished_twice_credits_once() {
+        let (_d, w) = plain_wallet();
+        let p: Proof = serde_json::from_value(json!({ "amount": 8, "id": "009a1f293253e41e", "secret": "s1", "C": G })).unwrap();
+        let op = op_of("sw", OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None });
+        w.change(|s| {
+            s.ops.push(op.clone());
+            Ok(())
+        })
+        .unwrap();
+        w.finish(&op, vec![(p.clone(), false)]).unwrap();
+        // A stale copy (the background loop racing a job) finishes it again.
+        assert_eq!(w.finish(&op, vec![(p, false)]).unwrap_err(), ALREADY_DONE);
+        assert_eq!(w.read(|s| s.mints["https://cashu.cz"].proofs.len()), 1);
+        assert_eq!(w.run("sw").unwrap_err(), "no such operation");
+    }
+
+    #[test]
+    fn an_invoice_is_not_paid_twice() {
+        let (_d, w) = plain_wallet();
+        let melt = op_of("m", OpKind::Melt { invoice: "lnbc1x".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: None });
+        w.change(|s| {
+            s.ops.push(melt);
+            s.paid_invoices.push_back(invoice_hash("lnbc1done"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(w.read(|s| invoice_used(s, "lnbc1x")).unwrap().contains("already being paid"));
+        assert!(w.read(|s| invoice_used(s, "lnbc1done")).unwrap().contains("already paid"));
+        assert!(w.read(|s| invoice_used(s, "lnbc1new")).is_none());
+        assert!(w.quote_invoice("https://cashu.cz", "sat", "lightning:LNBC1DONE").unwrap_err().contains("already paid"));
+    }
+
+    #[test]
+    fn an_unpaid_move_is_dropped_after_a_day_unless_a_payment_runs() {
+        let (_d, w) = plain_wallet();
+        let target = |id: &str| {
+            let mut o = op_of(id, OpKind::Mint { method: "bolt11".into(), lock: String::new(), quote: Some("q".into()), request: Some("lnbc".into()), extra: Value::Null, expiry: None, paid: false, target: true });
+            o.created_at = 1;
+            o
+        };
+        w.change(|s| {
+            s.ops.push(target("old"));
+            s.ops.push(target("paying"));
+            s.ops.push(op_of("m", OpKind::Melt { invoice: "lnbc2".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: Some("paying".into()) }));
+            let mut topup = target("topup");
+            if let OpKind::Mint { target, .. } = &mut topup.kind {
+                *target = false;
+            }
+            s.ops.push(topup);
+            Ok(())
+        })
+        .unwrap();
+        w.prune();
+        let left: Vec<String> = w.read(|s| s.ops.iter().map(|o| o.id.clone()).collect());
+        assert_eq!(left, vec!["paying", "m", "topup"]);
     }
 }

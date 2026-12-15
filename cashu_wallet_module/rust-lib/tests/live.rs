@@ -13,7 +13,11 @@ use logos_cashu_wallet::wallet::{Route, Wallet, USER};
 use serde_json::{json, Value};
 
 fn env() -> Option<(String, String)> {
-    Some((std::env::var("MINT").ok()?, std::env::var("OPERATOR").ok()?))
+    let v = (|| Some((std::env::var("MINT").ok()?, std::env::var("OPERATOR").ok()?)))();
+    if v.is_none() {
+        eprintln!("SKIPPED: set MINT and OPERATOR to run these live tests against real mints");
+    }
+    v
 }
 
 /// Does each exchange for real, but can lose an answer or bend one, like a bad network or a bad mint.
