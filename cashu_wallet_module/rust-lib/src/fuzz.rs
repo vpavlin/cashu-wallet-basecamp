@@ -25,7 +25,7 @@ use super::*;
 use cashu::dhke::{hash_to_curve, sign_message, verify_message};
 use cashu::nuts::Keys;
 use sha2::Digest;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const M1: &str = "https://fz1.test";
 const M2: &str = "https://fz2.test";
@@ -93,18 +93,21 @@ struct Melt {
     change: Vec<BlindSignature>,
     /// A proof of payment the mint shows (F16).
     preimage: Option<String>,
+    /// The mint stopped showing the proof (purged, stale answer) after the wallet saw it: the
+    /// wallet must remember it (0.2.8 audit, #1).
+    hidden: bool,
 }
 
 #[derive(Default)]
 struct Mt {
     kss: Vec<Ks>,
     /// Blinded message → its signature and the request that got it signed.
-    signed: HashMap<String, (BlindSignature, String)>,
+    signed: BTreeMap<String, (BlindSignature, String)>,
     spent: HashSet<String>,
     pending: HashSet<String>,
     /// quote → amount, state, request
-    quotes: HashMap<String, (u64, String, String)>,
-    melts: HashMap<String, Melt>,
+    quotes: BTreeMap<String, (u64, String, String)>,
+    melts: BTreeMap<String, Melt>,
 }
 
 fn bad(d: &str, code: u64) -> (u16, Vec<u8>) {
@@ -154,7 +157,7 @@ impl Mt {
 struct World {
     rng: Rng,
     seed: u64,
-    mints: HashMap<&'static str, Mt>,
+    mints: BTreeMap<&'static str, Mt>,
     faults: bool,
     /// The wallet "crashed": every request of its device fails until it is reopened.
     crashed: HashSet<&'static str>,
@@ -167,6 +170,9 @@ struct World {
     told_pending: HashSet<String>,
     /// Mint quotes whose invoice a melt the mint proved paid paid (F16): never dropped.
     proven_invoices: HashSet<String>,
+    /// Blank outputs of payments the user finished by hand: change signed on them later is found
+    /// only by a restore (INVARIANTS, known limitations), so A1 doesn't count it.
+    retired: HashSet<String>,
     /// How hard faults come in this sequence: 1 to 3 times the base rates.
     heat: u64,
 }
@@ -440,7 +446,7 @@ impl World {
                 let inv = b["request"].as_str().unwrap_or_default().to_string();
                 match amount_of(&inv) {
                     Some(a) if a > 0 => {
-                        m.melts.insert(melt_id.clone(), Melt { amount: a, invoice: inv.clone(), state: "UNPAID".into(), ys: vec![], sum_in: 0, outs: vec![], change: vec![], preimage: None });
+                        m.melts.insert(melt_id.clone(), Melt { amount: a, invoice: inv.clone(), state: "UNPAID".into(), ys: vec![], sum_in: 0, outs: vec![], change: vec![], preimage: None, hidden: false });
                         okj(json!({ "quote": melt_id, "amount": a, "fee_reserve": 2, "state": "UNPAID", "expiry": null, "request": inv, "unit": "sat" }))
                     }
                     _ => bad("Invalid invoice", 20000),
@@ -449,7 +455,7 @@ impl World {
             ("GET", p) if p.starts_with("/v1/melt/quote/bolt11/") => {
                 let q = p.rsplit('/').next().unwrap();
                 match m.melts.get(q) {
-                    Some(mt) => okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": mt.preimage })),
+                    Some(mt) => okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": if mt.hidden { None } else { mt.preimage.clone() } })),
                     None => bad("Unknown quote", 20007),
                 }
             }
@@ -514,7 +520,7 @@ impl World {
             _ => self.fail_melt(base, &q),
         }
         let mt = &self.mints[base].melts[&q];
-        okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": mt.preimage }))
+        okj(json!({ "quote": q, "amount": mt.amount, "fee_reserve": 2, "state": mt.state, "expiry": null, "request": mt.invoice, "change": mt.change, "payment_preimage": if mt.hidden { None } else { mt.preimage.clone() } }))
     }
 
     /// A hostile mint's answer: forged, stripped, extra or garbled.
@@ -672,11 +678,11 @@ impl Run {
     }
 
     fn with(seed: u64, verbose: bool, two: u64) -> Run {
-        let mut mints = HashMap::new();
+        let mut mints = BTreeMap::new();
         for m in [M1, M2] {
             mints.insert(m, Mt { kss: vec![keyset(seed, m, 0)], ..Default::default() });
         }
-        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3, told_pending: HashSet::new(), proven_invoices: HashSet::new() }));
+        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3, told_pending: HashSet::new(), proven_invoices: HashSet::new(), retired: HashSet::new() }));
         let dir = tempfile::tempdir().unwrap();
         let a = Dev::open(dir.path().join("a.json"), Arc::new(Net { w: world.clone(), who: "a" }));
         let ent = sha2::Sha256::digest(format!("phrase/{seed}").as_bytes());
@@ -911,7 +917,36 @@ impl Run {
                     }
                     n += 1;
                 }
-                format!("mint settled {n} pending payments")
+                // A proof the wallet has seen is sometimes no longer shown (0.2.8 audit, #1).
+                let seen: Vec<(String, String)> = w.read(|s| s.ops.iter().filter_map(|o| if let OpKind::Melt { quote, proof: Some(_), .. } = &o.kind { Some((o.mint.clone(), quote.clone())) } else { None }).collect());
+                let mut hid = 0;
+                for (m, q) in seen {
+                    if wd.rng.chance(800) {
+                        if let Some(x) = wd.mints.get_mut(m.as_str()).and_then(|mt| mt.melts.get_mut(&q)) {
+                            if x.preimage.is_some() && !x.hidden {
+                                x.hidden = true;
+                                hid += 1;
+                            }
+                        }
+                    }
+                }
+                let finish = wd.rng.chance(200);
+                drop(wd);
+                // The user's way out of a proven payment the mint never calls done.
+                let fin = if finish {
+                    let id = w.read(|s| s.ops.iter().find(|o| matches!(&o.kind, OpKind::Melt { proof: Some(_), .. })).map(|o| o.id.clone()));
+                    id.map(|id| {
+                        let outs: Vec<String> = w.read(|s| s.ops.iter().find(|o| o.id == id).map(|o| o.outputs.iter().map(|x| x.secret.clone()).collect()).unwrap_or_default());
+                        let r = w.finish_proven(&id).map(|v| v["state"].clone());
+                        if r.is_ok() {
+                            self.world.lock().unwrap().retired.extend(outs);
+                        }
+                        format!(", finished {id} by hand: {r:?}")
+                    })
+                } else {
+                    None
+                };
+                format!("mint settled {n} pending payments, hid {hid} proofs{}", fin.unwrap_or_default())
             }
             76..=77 => {
                 // Keyset rotation.
@@ -1042,7 +1077,8 @@ impl Run {
                     }
                 }
                 if e.elsewhere && !second {
-                    return Err(format!("C4 {url} marked \"phrase used elsewhere\" with one device"));
+                    let at = MARKED_AT.with(|m| m.borrow().lines().filter(|l| l.contains("logos_cashu_wallet::wallet::") && !l.contains("mark_elsewhere")).take(6).collect::<Vec<_>>().join(" <- "));
+                    return Err(format!("C4 {url} marked \"phrase used elsewhere\" with one device (marked in {at})"));
                 }
                 let bal: u64 = Wallet::balances(e).values().sum();
                 if bal != sum(&e.proofs) {
@@ -1162,6 +1198,7 @@ impl Run {
             })
         };
         let mut known = known_by(&self.a.w);
+        known.extend(self.world.lock().unwrap().retired.iter().cloned());
         if let Some(b) = &self.b {
             known.extend(known_by(&b.w));
         }

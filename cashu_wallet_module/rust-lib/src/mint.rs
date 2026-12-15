@@ -151,12 +151,28 @@ pub fn quote_nothing_paid(q: &Value) -> bool {
 /// The mint shows proof that a melt's invoice was paid: a bolt11 preimage, or a NUT-05
 /// `payment_proof` (INVARIANTS F16). Whatever its `state` says, such a payment is never failed.
 pub fn payment_proven(v: &Value) -> bool {
+    proof_of(v).is_some()
+}
+
+/// The proof of payment a melt answer carries, if any: a non-empty preimage string, or a
+/// non-empty `payment_proof` (string or object). `false`, `0`, `""`, `[]` are no proof
+/// (0.2.8 audit, #6).
+pub fn proof_of(v: &Value) -> Option<Value> {
     let set = |x: &Value| match x {
-        Value::Null => false,
         Value::String(s) => !s.trim().is_empty(),
         Value::Object(o) => !o.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        _ => true,
+        _ => false,
     };
-    set(&v["payment_preimage"]) || set(&v["payment_proof"])
+    let (pre, pp) = (&v["payment_preimage"], &v["payment_proof"]);
+    if !set(pre) && !set(pp) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    if set(pre) {
+        out.insert("payment_preimage".into(), pre.clone());
+    }
+    if set(pp) {
+        out.insert("payment_proof".into(), pp.clone());
+    }
+    Some(Value::Object(out))
 }

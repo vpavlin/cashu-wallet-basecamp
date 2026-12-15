@@ -30,6 +30,9 @@ struct MS {
     melt_preimage: Option<String>,
     melt_take: bool,
     melted: bool,
+    /// a refusal (detail, code) for the melt quote's state, and for the melt itself
+    melt_quote_err: Option<(String, u64)>,
+    melt_err: Option<(String, u64)>,
 }
 
 struct Mock {
@@ -140,6 +143,14 @@ impl Http for Mock {
                 okj(json!({ "signatures": sigs }))
             }
             ("POST", "/v1/melt/quote/bolt11") => okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": 0, "state": "UNPAID", "expiry": null, "request": b["request"] })),
+            ("GET", "/v1/melt/quote/bolt11/mq1") if s.melt_quote_err.is_some() => {
+                let (d, c) = s.melt_quote_err.clone().unwrap();
+                bad(&d, c)
+            }
+            ("POST", "/v1/melt/bolt11") if s.melt_err.is_some() => {
+                let (d, c) = s.melt_err.clone().unwrap();
+                bad(&d, c)
+            }
             ("GET", "/v1/melt/quote/bolt11/mq1") => {
                 let pre = if s.melted { s.melt_preimage.clone() } else { None };
                 okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": 0, "state": s.melt_state, "payment_preimage": pre }))
@@ -1349,7 +1360,9 @@ mod round4 {
         // Not over yet: kept even forced (0.2.7 audit, H2).
         assert!(w.remove_mint(URL, true).is_err());
         w.change(|s| {
-            s.ops[0].created_at = 0;
+            if let OpKind::Mint { quote_at, .. } = &mut s.ops[0].kind {
+                *quote_at = Some(0);
+            }
             Ok(())
         })
         .unwrap();
@@ -1784,7 +1797,7 @@ mod round5 {
             }
             let mut pay = s.ops[0].clone();
             pay.id = "pay".into();
-            pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()) };
+            pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None };
             s.ops.push(pay);
             Ok(())
         })
@@ -2240,4 +2253,218 @@ fn a_collision_with_a_removed_mints_keyset_is_refused() {
     let ks: KeySetInfo = serde_json::from_value(json!({ "id": id2, "unit": "sat", "active": true, "input_fee_ppk": 0 })).unwrap();
     let e = w.read(|s| Wallet::no_collision(s, "https://other.test", &[ks])).unwrap_err();
     assert!(e.contains("same coin secrets"), "{e}");
+}
+
+// ---- 0.2.8 audit (docs/INVARIANTS.md, 0.2.9) ----
+
+fn melt_ys(w: &Wallet, op: &str) -> Vec<String> {
+    w.read(|st| st.ops.iter().find(|o| o.id == op).map(|o| if let OpKind::Melt { inputs, .. } = &o.kind { inputs.iter().map(|p| p.y().unwrap().to_hex()).collect() } else { vec![] }).unwrap())
+}
+
+/// #1 / F16: a proof once shown is written down; a later answer without it neither pays again
+/// nor fails the payment. The user may finish it as paid, without the change.
+#[test]
+fn a_proof_once_shown_is_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_state = "UNPAID".into();
+        s.melt_preimage = Some("00".repeat(32));
+        s.melt_take = false;
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1sticky", 100, None).unwrap();
+    let before = bal(&w);
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op && matches!(&o.kind, OpKind::Melt { proof: Some(_), .. }))), "the proof wasn't written down");
+    // The mint forgets the preimage.
+    m.s.lock().unwrap().melt_preimage = None;
+    let e = w.run(&op).unwrap_err();
+    assert!(e.contains("proof"), "{e}");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "a proven payment was dropped");
+    assert_eq!(bal(&w), before, "coins of a proven payment came back");
+    // The user's way out: paid, without change.
+    assert_eq!(w.finish_proven(&op).unwrap()["state"], "done");
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)));
+    assert_eq!(bal(&w), before);
+}
+
+/// #1: only a proven payment can be finished as paid by the user.
+#[test]
+fn only_a_proven_payment_can_be_finished_by_hand() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_state = "PENDING".into();
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1byhand", 100, None).unwrap();
+    assert!(w.finish_proven(&op).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)));
+}
+
+/// #2: removing a mint never drops the invoice of a move whose payment runs at another mint.
+#[test]
+fn removing_a_mint_keeps_a_move_invoice_being_paid() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let (inv, _) = w.prepare_mint(URL, "bolt11", "sat", 20, USER).unwrap();
+    w.mint_invoice(&inv).unwrap();
+    w.change(|s| {
+        for o in s.ops.iter_mut() {
+            if let OpKind::Mint { due, target, expiry, .. } = &mut o.kind {
+                *due = Some(1);
+                *expiry = Some(1);
+                *target = true;
+            }
+        }
+        let mut pay = s.ops[0].clone();
+        pay.id = "pay".into();
+        pay.mint = "https://other.test".into();
+        pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None };
+        s.ops.push(pay);
+        Ok(())
+    })
+    .unwrap();
+    assert!(w.remove_mint(URL, false).is_err(), "the mint went with a move's invoice being paid");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == inv)));
+    assert!(w.remove_mint(URL, true).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == inv)));
+}
+
+/// #3: "Quote is pending" on the quote's state, or on the melt, never fails the payment.
+#[test]
+fn a_pending_refusal_never_fails_a_payment() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_state = "UNPAID".into();
+        s.melt_quote_err = Some(("Quote is pending".into(), 20005));
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1pend", 100, None).unwrap();
+    let before = bal(&w);
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "a pending quote failed the payment");
+    assert_eq!(bal(&w), before);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_quote_err = None;
+        s.melt_err = Some(("Quote is pending".into(), 20005));
+    }
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "a pending melt refusal failed the payment");
+    assert_eq!(bal(&w), before);
+    // A definitive refusal with an unpaid quote still gives the coins back.
+    m.s.lock().unwrap().melt_err = Some(("Transaction unbalanced".into(), 11002));
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)));
+    assert_eq!(bal(&w), 64);
+}
+
+/// #4: the day a forced removal waits for an invoice without an expiry counts from when the
+/// quote was asked for, not from when the operation was written down; dropping one says so.
+#[test]
+fn a_forced_removal_counts_from_the_quote() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+    w.change(|s| {
+        s.ops.iter_mut().for_each(|o| o.created_at = 1);
+        Ok(())
+    })
+    .unwrap();
+    w.mint_invoice(&op).unwrap();
+    assert!(w.remove_mint(URL, true).is_err(), "a fresh invoice was dropped");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)));
+    w.change(|s| {
+        for o in s.ops.iter_mut() {
+            if let OpKind::Mint { quote_at, .. } = &mut o.kind {
+                *quote_at = Some(1);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let r = w.remove_mint(URL, true).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|x| x.contains("without an expiry")), "{r}");
+}
+
+/// #5: PENDING with a proof and every coin spent is finished as paid.
+#[test]
+fn a_pending_payment_with_a_proof_and_spent_coins_is_done() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_state = "PENDING".into();
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1pendproof", 100, None).unwrap();
+    let before = bal(&w);
+    assert_eq!(w.run(&op).unwrap()["state"], "pending");
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melted = true;
+        s.melt_preimage = Some("11".repeat(32));
+        let ys = melt_ys(&w, &op);
+        s.spent.extend(ys);
+    }
+    assert_eq!(w.run(&op).unwrap()["state"], "done");
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)));
+    assert_eq!(bal(&w), before);
+}
+
+/// #6: `false`, `0`, `""` and `[]` are no proof of payment.
+#[test]
+fn only_a_real_proof_counts() {
+    use crate::mint::payment_proven;
+    for v in [json!(false), json!(0), json!(""), json!([]), json!(true), json!(1), json!({})] {
+        assert!(!payment_proven(&json!({ "payment_preimage": v.clone() })), "{v}");
+        assert!(!payment_proven(&json!({ "payment_proof": v.clone() })), "{v}");
+    }
+    assert!(payment_proven(&json!({ "payment_preimage": "ab" })));
+    assert!(payment_proven(&json!({ "payment_proof": { "preimage": "ab" } })));
+}
+
+/// #7: an operation for a mint removed meanwhile isn't written down.
+#[test]
+fn no_operation_for_a_mint_removed_meanwhile() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let op = Op { id: "orphan".into(), mint: "https://gone.test".into(), unit: "sat".into(), amount: 1, outputs: vec![], kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: USER.into(), grant: None, created_at: now_ms(), error: None };
+    assert!(w.add_op_with(op, &[], |_| Ok(vec![])).is_err());
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == "orphan")));
+}
+
+/// #8: a save whose rename fails leaves no complete tmp the next open would adopt.
+#[test]
+fn a_failed_save_comes_not_back() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let file = d.path().join("w.json");
+    let w = wallet(&d, "w.json", &m);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("x"), b"x").unwrap();
+    assert!(w.change(|s| {
+        s.history.clear();
+        Ok(())
+    })
+    .is_err());
+    assert!(!file.with_extension("tmp").exists(), "a failed save left its state to be adopted");
 }

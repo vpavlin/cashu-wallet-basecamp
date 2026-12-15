@@ -49,6 +49,9 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     /// the mint can't say), so a mint whose phrase lookup keeps failing takes new operations
     /// again. The user only. A job: `{ mint, counters, jumped }`.
     fn skip_ahead(&self, url: String) -> String;
+    /// Finishes a payment the mint showed a proof of payment for but never calls done: paid,
+    /// without its change. The user only. A job: `{ state }`.
+    fn finish_proven(&self, op: String) -> String;
     /// Takes in a Cashu token (swapped for fresh coins). Any module; an app only at a mint the
     /// wallet already uses. A job: `{ amount }`.
     fn receive(&self, token: String) -> String;
@@ -320,7 +323,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         // this (the dispatching) thread would wait on itself.
         self.user(|w| {
             let w = w.clone();
-            Ok(self.job_start(USER, move || w.remove_mint(&url, force).map(|_| json!({})))?)
+            Ok(self.job_start(USER, move || w.remove_mint(&url, force))?)
         })
     }
 
@@ -328,6 +331,14 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         self.user(|w| {
             let w = w.clone();
             Ok(self.job_start(USER, move || w.skip_ahead(&url))?)
+        })
+    }
+
+    /// The user finishes a payment the mint proved paid but never calls done, without its change.
+    fn finish_proven(&self, op: String) -> String {
+        self.user(|w| {
+            let w = w.clone();
+            Ok(self.job_start(USER, move || w.finish_proven(&op))?)
         })
     }
 
