@@ -79,6 +79,9 @@ pub struct Output {
     /// Goes into the token being made (a send), not back into the wallet.
     #[serde(default)]
     pub send: bool,
+    /// A blank output (NUT-08): its amount is whatever the mint gives back.
+    #[serde(default)]
+    pub blank: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +102,18 @@ pub enum OpKind {
         purpose: String,
         /// For change and reclaim: the pending token this settles.
         settles: Option<String>,
+    },
+    /// Paying a Lightning invoice with coins (NUT-05). The coins sit here, out of the wallet,
+    /// until the mint says the invoice is paid (change comes back) or failed (they return).
+    Melt {
+        invoice: String,
+        quote: String,
+        /// The most the mint may keep for routing.
+        reserve: u64,
+        inputs: Vec<Proof>,
+        /// A mint operation at another mint that this pays for (moving sats between mints).
+        #[serde(default)]
+        pays: Option<String>,
     },
 }
 
@@ -444,7 +459,7 @@ impl Wallet {
             .map(|&a| {
                 let secret = Secret::generate();
                 let (b, r) = blind_message(&secret.to_bytes(), None).map_err(|e| e.to_string())?;
-                Ok(Output { amount: a, keyset: keyset.to_string(), secret: secret.to_string(), r: r.to_secret_hex(), b: b.to_hex(), send })
+                Ok(Output { amount: a, keyset: keyset.to_string(), secret: secret.to_string(), r: r.to_secret_hex(), b: b.to_hex(), send, blank: false })
             })
             .collect()
     }
@@ -525,6 +540,7 @@ impl Wallet {
                         }
                     }
                 }
+                OpKind::Melt { .. } => return Err("a payment ends in finish_melt".into()),
             }
             let amount = if kind == "sent" { sum(&send) } else { got };
             Self::history(s, kind, &op2.mint, &op2.unit, amount, &op2.app);
@@ -578,6 +594,7 @@ impl Wallet {
         let r = match &op.kind {
             OpKind::Mint { .. } => self.run_mint(&op),
             OpKind::Swap { .. } => self.run_swap(&op),
+            OpKind::Melt { .. } => self.run_melt(&op),
         };
         if let Err(e) = &r {
             self.set_error(op_id, e);
@@ -585,39 +602,55 @@ impl Wallet {
         r
     }
 
+    /// Asks the mint for the operation's quote once (kept on disk); answers its id and request.
+    fn ensure_quote(&self, op: &Op, c: &MintClient) -> Result<(String, Option<String>), String> {
+        let OpKind::Mint { method, lock, quote, request, extra, .. } = &op.kind else { return Err("not a mint operation".into()) };
+        if let Some(q) = quote {
+            return Ok((q.clone(), request.clone()));
+        }
+        let lock_key = SecretKey::from_hex(lock).map_err(|e| e.to_string())?;
+        // A refused quote request leaves nothing at the mint: forget the operation (a lost
+        // answer, by contrast, may have made a quote, and is asked again later).
+        let q = match c.mint_quote(method, op.amount, &op.unit, &lock_key.public_key(), extra) {
+            Ok(q) => q,
+            Err(e) if e.starts_with("the mint refused (4") => {
+                self.drop_op(&op.id, vec![], None)?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        let id = q["quote"].as_str().ok_or("the mint sent no quote id")?.to_string();
+        let request = q["request"].as_str().map(str::to_string);
+        let expiry = q["expiry"].as_u64();
+        let (qid, oid, req) = (id.clone(), op.id.clone(), request.clone());
+        self.change(move |s| {
+            if let Some(OpKind::Mint { quote, request: r, expiry: x, .. }) = s.ops.iter_mut().find(|o| o.id == oid).map(|o| &mut o.kind) {
+                *quote = Some(qid);
+                *r = req;
+                *x = expiry;
+            }
+            Ok(())
+        })?;
+        Ok((id, request))
+    }
+
+    /// A mint operation's invoice, without waiting for it to be paid: `{ quote, request }`.
+    pub fn mint_invoice(&self, op_id: &str) -> Result<Value, String> {
+        let op = self.read(|s| s.ops.iter().find(|o| o.id == op_id).cloned()).ok_or("no such operation")?;
+        let guard = self.mint_lock(&op.mint);
+        let _g = guard.lock().unwrap();
+        let e = self.entry(&op.mint)?;
+        let c = MintClient::new(self.http(e.route), &op.mint, &op.id);
+        let (quote, request) = self.ensure_quote(&op, &c).inspect_err(|e| self.set_error(op_id, e))?;
+        Ok(json!({ "quote": quote, "request": request }))
+    }
+
     fn run_mint(&self, op: &Op) -> Result<Value, String> {
-        let OpKind::Mint { method, lock, quote, extra, .. } = &op.kind else { unreachable!() };
+        let OpKind::Mint { method, lock, .. } = &op.kind else { unreachable!() };
         let e = self.entry(&op.mint)?;
         let c = MintClient::new(self.http(e.route), &op.mint, &op.id);
         let lock_key = SecretKey::from_hex(lock).map_err(|e| e.to_string())?;
-        let quote = match quote {
-            Some(q) => q.clone(),
-            None => {
-                // A refused quote request leaves nothing at the mint: forget the operation (a lost
-                // answer, by contrast, may have made a quote, and is asked again later).
-                let q = match c.mint_quote(method, op.amount, &op.unit, &lock_key.public_key(), extra) {
-                    Ok(q) => q,
-                    Err(e) if e.starts_with("the mint refused (4") => {
-                        self.drop_op(&op.id, vec![], None)?;
-                        return Err(e);
-                    }
-                    Err(e) => return Err(e),
-                };
-                let id = q["quote"].as_str().ok_or("the mint sent no quote id")?.to_string();
-                let request = q["request"].as_str().map(str::to_string);
-                let expiry = q["expiry"].as_u64();
-                let (qid, oid) = (id.clone(), op.id.clone());
-                self.change(move |s| {
-                    if let Some(OpKind::Mint { quote, request: r, expiry: x, .. }) = s.ops.iter_mut().find(|o| o.id == oid).map(|o| &mut o.kind) {
-                        *quote = Some(qid);
-                        *r = request;
-                        *x = expiry;
-                    }
-                    Ok(())
-                })?;
-                id
-            }
-        };
+        let (quote, _) = self.ensure_quote(op, &c)?;
         // A payment shows up a moment after the quote (an allowance) or when somebody pays it
         // (an invoice): look a few times, then leave the operation waiting.
         let mut state = c.mint_quote_state(method, &quote)?;
@@ -743,6 +776,206 @@ impl Wallet {
                     return self.run_swap(&next);
                 }
                 Err(err)
+            }
+        }
+    }
+
+    // ---- paying out (NUT-05) --------------------------------------------------------------
+
+    /// What paying `invoice` from `mint` costs: `{ quote, amount, feeReserve, expiry, invoice }`.
+    pub fn quote_invoice(&self, mint: &str, unit: &str, invoice: &str) -> Result<Value, String> {
+        let mint = normalize(mint)?;
+        let invoice = invoice.trim();
+        let invoice = invoice.strip_prefix("lightning:").or(invoice.strip_prefix("LIGHTNING:")).unwrap_or(invoice).to_ascii_lowercase();
+        if !invoice.starts_with("ln") || invoice.len() > 4096 || !invoice.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("not a Lightning invoice".into());
+        }
+        let e = self.entry(&mint)?;
+        let c = MintClient::new(self.http(e.route), &mint, &random_id());
+        let q = c.melt_quote(&invoice, unit)?;
+        let amount = q["amount"].as_u64().ok_or("the mint sent no amount")?;
+        q["quote"].as_str().ok_or("the mint sent no quote id")?;
+        Ok(json!({ "quote": q["quote"], "amount": amount, "feeReserve": q["fee_reserve"].as_u64().unwrap_or(0), "expiry": q["expiry"], "invoice": invoice, "mint": mint, "unit": unit }))
+    }
+
+    /// Writes down paying `invoice` with coins from `mint`, costing at most `max`: the coins
+    /// leave the wallet into the operation, which `run` carries out. `pays`: a mint operation at
+    /// another mint that this pays for. Answers the operation and the quote.
+    pub fn prepare_melt(&self, mint: &str, unit: &str, invoice: &str, max: u64, pays: Option<String>) -> Result<(String, Value), String> {
+        let q = self.quote_invoice(mint, unit, invoice)?;
+        let mint = normalize(mint)?;
+        let quote = q["quote"].as_str().unwrap_or_default().to_string();
+        let (amount, reserve) = (q["amount"].as_u64().unwrap_or(0), q["feeReserve"].as_u64().unwrap_or(0));
+        if amount == 0 || amount > MAX_LIMIT {
+            return Err("the invoice must name an amount".into());
+        }
+        if amount + reserve > max {
+            return Err(format!("this would cost up to {} {unit} with the routing fee, more than {max}", amount + reserve));
+        }
+        let iso = random_id();
+        let keyset = self.active_keyset(&mint, unit, &iso)?;
+        let e = self.entry(&mint)?;
+        let unit_ids: Vec<Id> = e.keysets.iter().filter(|k| k.unit.to_string() == unit).map(|k| k.id).collect();
+        let mine: Vec<Proof> = e.proofs.iter().filter(|p| unit_ids.contains(&p.keyset_id)).cloned().collect();
+        // The coins cover the invoice, the routing reserve, and the mint's fee on the coins themselves.
+        let mut need = amount + reserve;
+        let coins = loop {
+            let short = || format!("not enough at this mint: paying this takes up to {need} {unit}, it holds {}", sum(&mine));
+            let chosen = pick(&mine, need).ok_or_else(short)?;
+            let coins: Vec<Proof> = chosen.iter().map(|&i| mine[i].clone()).collect();
+            let want = amount + reserve + fee(&e.keysets, &coins);
+            if sum(&coins) >= want {
+                break coins;
+            }
+            if want <= need || want > sum(&mine) {
+                return Err(short());
+            }
+            need = want;
+        };
+        // Enough blank outputs to carry back any amount up to what may be left over.
+        let over = sum(&coins).saturating_sub(amount + fee(&e.keysets, &coins));
+        let blanks = (64 - over.leading_zeros()) as usize;
+        let mut outputs = Self::outputs(keyset, &vec![1; blanks], false)?;
+        outputs.iter_mut().for_each(|o| o.blank = true);
+        let op = Op {
+            id: random_id(),
+            mint,
+            unit: unit.into(),
+            amount,
+            outputs,
+            kind: OpKind::Melt { invoice: q["invoice"].as_str().unwrap_or_default().into(), quote, reserve, inputs: coins.clone(), pays },
+            app: USER.into(),
+            grant: None,
+            created_at: now_ms(),
+            error: None,
+        };
+        Ok((self.add_op(op, &coins)?, q))
+    }
+
+    fn run_melt(&self, op: &Op) -> Result<Value, String> {
+        let OpKind::Melt { quote, inputs, .. } = &op.kind else { unreachable!() };
+        let e = self.entry(&op.mint)?;
+        let c = MintClient::new(self.http(e.route), &op.mint, &op.id);
+        let state = |v: &Value| v["state"].as_str().unwrap_or("").to_ascii_uppercase();
+        // Where it stands first: a resumed payment may be done, or under way.
+        let now = c.melt_quote_state(quote)?;
+        let r = match state(&now).as_str() {
+            "PAID" => now,
+            "PENDING" => return Ok(json!({ "state": "pending" })),
+            _ => match c.melt(quote, inputs, Self::blinded(&op.outputs)?) {
+                Ok(v) => v,
+                // Refused, or the answer got lost: the quote says which.
+                Err(err) => match c.melt_quote_state(quote) {
+                    Ok(v) if state(&v) == "PAID" => v,
+                    Ok(v) if state(&v) == "PENDING" => return Ok(json!({ "state": "pending" })),
+                    Ok(_) => return self.melt_failed(op, &c, err),
+                    Err(_) => return Err(err),
+                },
+            },
+        };
+        match state(&r).as_str() {
+            "PAID" => self.finish_melt(op, &c, &r),
+            "PENDING" => Ok(json!({ "state": "pending" })),
+            _ => self.melt_failed(op, &c, "the mint could not pay the invoice".into()),
+        }
+    }
+
+    /// The invoice was not paid: the coins go back to the wallet, those still unspent.
+    fn melt_failed(&self, op: &Op, c: &MintClient, err: String) -> Result<Value, String> {
+        let OpKind::Melt { inputs, .. } = &op.kind else { unreachable!() };
+        let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
+        let states = c.check_state(ys.clone()).map_err(|_| err.clone())?;
+        if states.states.len() != inputs.len() || states.states.iter().any(|s| s.state == cashu::nuts::State::Pending) {
+            return Err(format!("{err}; the coins are still held at the mint, so this is looked at again later"));
+        }
+        let good: Vec<Proof> = inputs.iter().filter(|p| p.y().ok().is_some_and(|y| states.states.iter().any(|s| s.y == y && s.state == cashu::nuts::State::Unspent))).cloned().collect();
+        let lost = sum(inputs).saturating_sub(sum(&good));
+        self.drop_op(&op.id, good, None)?;
+        self.note_loss(op, lost);
+        Err(format!("{err}; the coins are back in the wallet"))
+    }
+
+    /// Paid: the change (signatures on our blank outputs, in their order) comes back in.
+    fn finish_melt(&self, op: &Op, c: &MintClient, r: &Value) -> Result<Value, String> {
+        let OpKind::Melt { inputs, pays, .. } = &op.kind else { unreachable!() };
+        let mut sigs: Vec<BlindSignature> = serde_json::from_value(r["change"].clone()).unwrap_or_default();
+        if sigs.is_empty() && !op.outputs.is_empty() {
+            // The change went with a lost answer: the mint keeps the signatures (NUT-09).
+            if let Ok(rr) = c.restore(Self::blinded(&op.outputs)?) {
+                let by_b: BTreeMap<String, BlindSignature> = rr.outputs.iter().zip(rr.signatures).map(|(o, s)| (o.blinded_secret.to_hex(), s)).collect();
+                sigs = op.outputs.iter().map_while(|o| by_b.get(&o.b).cloned()).collect();
+            }
+        }
+        let change = self.unblind_change(&op.mint, &op.outputs, sigs)?;
+        let back = sum(&change);
+        let cost = sum(inputs).saturating_sub(back);
+        let op2 = op.clone();
+        self.change(move |s| {
+            s.ops.retain(|o| o.id != op2.id);
+            let e = s.mints.get_mut(&op2.mint).ok_or("unknown mint")?;
+            e.proofs.extend(change);
+            Self::history(s, "paid", &op2.mint, &op2.unit, cost, &op2.app);
+            Ok(())
+        })?;
+        let mut v = json!({ "state": "done", "paid": op.amount, "fee": cost.saturating_sub(op.amount), "cost": cost, "preimage": r["payment_preimage"] });
+        // Moving sats: the other mint sees its invoice paid and issues the coins.
+        if let Some(m) = pays {
+            match self.run(m) {
+                Ok(x) => v["minted"] = x,
+                Err(e) => v["mintError"] = e.into(),
+            }
+        }
+        Ok(v)
+    }
+
+    /// Coins from the signatures on blank outputs, whatever amount each carries.
+    fn unblind_change(&self, mint: &str, outputs: &[Output], sigs: Vec<BlindSignature>) -> Result<Vec<Proof>, String> {
+        if sigs.len() > outputs.len() {
+            return Err("the mint returned more change than it was asked for".into());
+        }
+        let e = self.entry(mint)?;
+        let mut out = vec![];
+        for (o, sig) in outputs.iter().zip(sigs) {
+            if !o.blank || sig.keyset_id.to_string() != o.keyset {
+                return Err("the mint signed something we did not ask for".into());
+            }
+            let keys = e.keys.get(&o.keyset).ok_or("signature from an unknown keyset")?;
+            let key = keys.amount_key(sig.amount).ok_or("no key for that amount")?;
+            let b = PublicKey::from_hex(&o.b).map_err(|e| e.to_string())?;
+            sig.verify_dleq(key, b).map_err(|e| format!("the mint's signature does not prove its key ({e}); refusing coins that could be marked"))?;
+            let r = SecretKey::from_hex(&o.r).map_err(|e| e.to_string())?;
+            let secret = Secret::from_str(&o.secret).map_err(|e| e.to_string())?;
+            let mut p = construct_proofs(vec![sig], vec![r], vec![secret], keys).map_err(|e| e.to_string())?;
+            out.push(p.remove(0));
+        }
+        Ok(out)
+    }
+
+    /// Moves `amount` from one mint to another: the other mint makes an invoice, this one pays
+    /// it. The routing fee comes on top, from `from`. Answers both operations.
+    pub fn prepare_move(&self, from: &str, to: &str, unit: &str, amount: u64) -> Result<(String, String, Value), String> {
+        let (from, to) = (normalize(from)?, normalize(to)?);
+        if from == to {
+            return Err("pick two different mints".into());
+        }
+        self.entry(&to)?;
+        let (mint_op, _) = self.prepare_mint(&to, "bolt11", unit, amount, USER)?;
+        let inv = match self.mint_invoice(&mint_op) {
+            Ok(v) => v["request"].as_str().map(str::to_string),
+            Err(e) => {
+                let _ = self.drop_op(&mint_op, vec![], None);
+                return Err(format!("{to}: {e}"));
+            }
+        };
+        let Some(inv) = inv else {
+            let _ = self.drop_op(&mint_op, vec![], None);
+            return Err("the receiving mint made no invoice".into());
+        };
+        match self.prepare_melt(&from, unit, &inv, amount.saturating_mul(2).max(amount + 100), Some(mint_op.clone())) {
+            Ok((melt_op, q)) => Ok((melt_op, mint_op, q)),
+            Err(e) => {
+                let _ = self.drop_op(&mint_op, vec![], None);
+                Err(e)
             }
         }
     }
@@ -1134,6 +1367,7 @@ impl Wallet {
                     let (kind, request) = match &o.kind {
                         OpKind::Mint { method, request, .. } => (format!("mint:{method}"), request.clone()),
                         OpKind::Swap { purpose, .. } => (purpose.clone(), None),
+                        OpKind::Melt { invoice, .. } => ("pay".to_string(), Some(invoice.clone())),
                     };
                     json!({ "id": o.id, "kind": kind, "mint": o.mint, "unit": o.unit, "amount": o.amount, "app": o.app, "error": o.error, "request": request, "createdAt": o.created_at })
                 })
@@ -1164,6 +1398,12 @@ impl Wallet {
     /// Operation ids that were interrupted (for a retry at start).
     pub fn interrupted(&self) -> Vec<String> {
         self.read(|s| s.ops.iter().filter(|o| !matches!(&o.kind, OpKind::Mint { quote: None, .. })).map(|o| o.id.clone()).collect())
+    }
+
+    /// Operations waiting on a mint that the wallet looks at again by itself: payments under
+    /// way and swaps whose answer got lost (not invoices waiting for somebody to pay them).
+    pub fn retryable(&self) -> Vec<String> {
+        self.read(|s| s.ops.iter().filter(|o| matches!(&o.kind, OpKind::Melt { .. } | OpKind::Swap { .. })).map(|o| o.id.clone()).collect())
     }
 
     pub fn op_owner(&self, id: &str) -> Option<String> {

@@ -38,6 +38,29 @@ Item {
     property string sentToken: ""
     property string sentWhat: ""
     property bool sending: false
+    // pay out (Lightning) and move between mints
+    property var payQuote: null          // { amount, feeReserve, mint, invoice } once checked
+    property string payStep: ""          // "quote", "pay" while busy
+    property string payNote: ""
+    property bool payNoteBad: false
+    property bool moving: false
+    property string moveNote: ""
+    property bool moveNoteBad: false
+    // what the user picked in each list, by key: the lists are rebuilt on every refresh (balances
+    // change), and a rebuilt list would otherwise jump back to its first entry
+    property string pickTop: ""
+    property string pickSend: ""
+    property string pickPay: ""
+    property string pickFrom: ""
+    property string pickTo: ""
+    function keepPick(box, keys, want, fallback) {
+        Qt.callLater(function () {
+            var i = want ? keys.indexOf(want) : -1
+            if (i < 0 && fallback !== undefined) i = fallback
+            if (i >= 0 && i < keys.length && box.currentIndex !== i) box.currentIndex = i
+        })
+    }
+    function accKey(a) { return a.mint + "|" + a.unit }
 
     // ── core calls ──
     function parse(raw) {
@@ -168,7 +191,23 @@ Item {
     function pastGrants() { return (st.grants || []).filter(function (g) { return g.state === "denied" || g.state === "revoked" }) }
 
     // ── activity ──
-    function isOut(k) { return k === "spent" || k === "sent" || k === "lost" }
+    function isOut(k) { return k === "spent" || k === "sent" || k === "lost" || k === "paid" }
+    function satAccounts() { return spendable().filter(function (a) { return a.unit === "sat" }) }
+    function payFailed(e) { payStep = ""; payNote = e; payNoteBad = true }
+    function payDone(r) {
+        payStep = ""; payQuote = null; payNoteBad = false
+        payNote = r.state === "pending" ? "The payment is under way. Lightning can take a while; the wallet keeps checking, and the coins come back if it fails."
+                : "Done: paid " + amountText(r.paid, "sat") + (r.fee ? " + " + amountText(r.fee, "sat") + " routing fee" : "") + "."
+        if (r.state !== "pending") payBox.text = ""
+    }
+    function moveDone(r) {
+        moving = false; moveNoteBad = false
+        if (r.state === "pending") { moveNote = "Paid, the Lightning payment is still under way. The coins appear at the other mint once it lands (the wallet keeps checking)."; return }
+        var got = r.minted && r.minted.state === "done"
+        moveNote = got ? "Done: moved " + amountText(r.paid, "sat") + (r.fee ? " for a " + amountText(r.fee, "sat") + " routing fee" : "") + "."
+                       : "Paid " + amountText(r.paid, "sat") + "; the other mint hasn't issued the coins yet (" + (r.mintError || "waiting") + "). See Activity: it is retried."
+        moveAmt.text = ""
+    }
     function kindText(h) {
         var app = h.app && h.app !== "user" ? h.app : ""
         switch (h.kind) {
@@ -179,6 +218,7 @@ Item {
         case "spent": return app ? "Paid by " + app : "Paid"
         case "sent": return "Sent as a token"
         case "lost": return "Lost" + (app ? " (" + app + ")" : "")
+        case "paid": return "Paid a Lightning invoice (with its fee)"
         }
         return h.kind
     }
@@ -373,6 +413,8 @@ Item {
                             visible: root.satMints().length > 0
                             Layout.fillWidth: true
                             model: root.satMints().map(function (m) { return (m.name || root.shortUrl(m.url)) + "  ·  " + root.amountText((m.balances || {}).sat || 0, "sat") })
+                            onActivated: function (i) { root.pickTop = root.satMints()[i] ? root.satMints()[i].url : "" }
+                            onModelChanged: root.keepPick(topMint, root.satMints().map(function (m) { return m.url }), root.pickTop)
                         }
                         LogosText { visible: root.satMints().length > 0; text: "Amount (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         RowLayout {
@@ -467,6 +509,8 @@ Item {
                         LogosComboBox {
                             id: sendAcct; visible: root.spendable().length > 0; Layout.fillWidth: true
                             model: root.spendable().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
+                            onActivated: function (i) { root.pickSend = root.spendable()[i] ? root.accKey(root.spendable()[i]) : "" }
+                            onModelChanged: root.keepPick(sendAcct, root.spendable().map(root.accKey), root.pickSend)
                         }
                         LogosText { visible: root.spendable().length > 0; text: "Amount"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
                         LogosTextField { id: sendAmt; visible: root.spendable().length > 0; Layout.fillWidth: true; placeholderText: "e.g. 100"; validator: IntValidator { bottom: 1; top: 100000000 } }
@@ -486,6 +530,109 @@ Item {
                         }
                     }
                 }
+                // Lightning: pay an invoice with coins from one mint
+                LogosFrame {
+                    visible: root.sentToken === "" && root.satAccounts().length > 0
+                    Layout.fillWidth: true
+                    contentItem: ColumnLayout {
+                        spacing: Theme.spacing.small
+                        LogosText { text: "Pay a Lightning invoice"; font.weight: Theme.typography.weightBold }
+                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                    text: "The mint pays the invoice for you with your coins. It keeps a little for routing; what it doesn't use comes back." }
+                        LogosText { text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosComboBox {
+                            id: payAcct; Layout.fillWidth: true
+                            model: root.satAccounts().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
+                            onActivated: function (i) { root.payQuote = null; root.pickPay = root.satAccounts()[i] ? root.satAccounts()[i].mint : "" }
+                            onModelChanged: root.keepPick(payAcct, root.satAccounts().map(function (a) { return a.mint }), root.pickPay)
+                        }
+                        LogosTextArea { id: payBox; Layout.fillWidth: true; Layout.preferredHeight: 72; wrapMode: TextArea.WrapAnywhere; placeholderText: "lnbc…"
+                                        onTextChanged: root.payQuote = null }
+                        LogosText {
+                            visible: root.payQuote !== null; Layout.fillWidth: true; wrapMode: Text.Wrap
+                            text: root.payQuote ? "Pays " + root.amountText(root.payQuote.amount, "sat") + ", plus up to " + root.amountText(root.payQuote.feeReserve, "sat") + " for routing." : ""
+                        }
+                        LogosButton {
+                            Layout.fillWidth: true; variant: LogosButton.Variant.Primary
+                            enabled: root.payStep === "" && payAcct.currentIndex >= 0 && payBox.text.trim().length > 20 && !root.busy()
+                            text: root.payStep === "quote" ? "Asking the mint…" : root.payStep === "pay" ? "Paying…" : root.payQuote ? "Pay " + root.amountText(root.payQuote.amount + root.payQuote.feeReserve, "sat") + " at most" : "Check the cost"
+                            onClicked: {
+                                var a = root.satAccounts()[payAcct.currentIndex]
+                                root.payNote = ""; root.payNoteBad = false
+                                if (!root.payQuote) {
+                                    root.payStep = "quote"
+                                    root.call("quote_invoice", [a.mint, "sat", payBox.text.trim()], function (v) {
+                                        root.track(v, "Pay", function (r) { root.payStep = ""; root.payQuote = r }, root.payFailed)
+                                    })
+                                    return
+                                }
+                                var q = root.payQuote
+                                root.payStep = "pay"
+                                root.call("pay_invoice", [a.mint, "sat", payBox.text.trim(), q.amount + q.feeReserve], function (v) { root.track(v, "Pay", root.payDone, root.payFailed) })
+                            }
+                        }
+                        StatusLine {
+                            busy: root.payStep !== ""
+                            text: root.payStep === "quote" ? "Asking the mint what this costs…" : root.payStep === "pay" ? "The mint is paying the invoice. A Lightning payment can take up to a minute or two." : root.payNote
+                            color: root.payStep !== "" ? root.cSec : (root.payNoteBad ? root.cBad : (root.payNote.indexOf("Done") === 0 ? root.cGood : root.cWarn))
+                        }
+                    }
+                }
+
+                // Move sats between two of your mints (over Lightning)
+                LogosFrame {
+                    visible: root.sentToken === "" && root.satAccounts().length > 0 && root.satMints().length > 1
+                    Layout.fillWidth: true
+                    contentItem: ColumnLayout {
+                        spacing: Theme.spacing.small
+                        LogosText { text: "Move to another mint"; font.weight: Theme.typography.weightBold }
+                        LogosText { Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                    text: "For an app that takes only some mints: the other mint makes an invoice, and this one pays it. The routing fee (usually a sat or two) comes on top, from the mint you move from." }
+                        LogosText { text: "From"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosComboBox { id: moveFrom; Layout.fillWidth: true
+                                        model: root.satAccounts().map(function (a) { return a.name + "  ·  " + root.amountText(a.amount, a.unit) })
+                                        onActivated: function (i) {
+                                            root.pickFrom = root.satAccounts()[i] ? root.satAccounts()[i].mint : ""
+                                            // "To" still on the mint now picked as "From": move it to another one
+                                            var t = root.satMints()[moveTo.currentIndex]
+                                            if (t && t.url === root.pickFrom) { for (var k = 0; k < root.satMints().length; k++) if (root.satMints()[k].url !== root.pickFrom) { moveTo.currentIndex = k; root.pickTo = root.satMints()[k].url; break } }
+                                        }
+                                        onModelChanged: root.keepPick(moveFrom, root.satAccounts().map(function (a) { return a.mint }), root.pickFrom) }
+                        LogosText { text: "To"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosComboBox { id: moveTo; Layout.fillWidth: true
+                                        model: root.satMints().map(function (m) { return (m.name || root.shortUrl(m.url)) + "  ·  " + root.amountText((m.balances || {}).sat || 0, "sat") })
+                                        onActivated: function (i) { root.pickTo = root.satMints()[i] ? root.satMints()[i].url : "" }
+                                        // nothing picked yet: the first mint that isn't the one moved from
+                                        onModelChanged: {
+                                            var urls = root.satMints().map(function (m) { return m.url })
+                                            var fa = root.satAccounts()[Math.max(0, moveFrom.currentIndex)]
+                                            var from = root.pickFrom || (fa ? fa.mint : "")
+                                            var other = -1; for (var k = 0; k < urls.length; k++) if (urls[k] !== from) { other = k; break }
+                                            root.keepPick(moveTo, urls, root.pickTo, other)
+                                        } }
+                        LogosText { text: "Amount to arrive (sats)"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosTextField { id: moveAmt; Layout.fillWidth: true; placeholderText: "e.g. 500"; validator: IntValidator { bottom: 1; top: 100000000 } }
+                        LogosButton {
+                            Layout.fillWidth: true; variant: LogosButton.Variant.Primary
+                            readonly property string fromUrl: moveFrom.currentIndex >= 0 && root.satAccounts()[moveFrom.currentIndex] ? root.satAccounts()[moveFrom.currentIndex].mint : ""
+                            readonly property string toUrl: moveTo.currentIndex >= 0 && root.satMints()[moveTo.currentIndex] ? root.satMints()[moveTo.currentIndex].url : ""
+                            enabled: !root.moving && !root.busy() && fromUrl !== "" && toUrl !== "" && fromUrl !== toUrl && Number(moveAmt.text) > 0
+                            text: root.moving ? "Moving…" : fromUrl !== "" && fromUrl === toUrl ? "Pick two different mints" : "Move"
+                            onClicked: {
+                                root.moving = true; root.moveNote = ""; root.moveNoteBad = false
+                                root.call("move_sats", [fromUrl, toUrl, "sat", Math.floor(Number(moveAmt.text))], function (v) {
+                                    root.track(v, "Move", root.moveDone, function (e) { root.moving = false; root.moveNote = e; root.moveNoteBad = true })
+                                })
+                            }
+                        }
+                        StatusLine {
+                            busy: root.moving
+                            text: root.moving ? "Getting an invoice from the other mint, then paying it from this one. Through Tor and Lightning this can take a minute or two." : root.moveNote
+                            color: root.moving ? root.cSec : (root.moveNoteBad ? root.cBad : (root.moveNote.indexOf("Done") === 0 ? root.cGood : root.cWarn))
+                        }
+                    }
+                }
+
                 LogosFrame {
                     visible: root.sentToken !== ""
                     Layout.fillWidth: true
@@ -512,7 +659,9 @@ Item {
                     delegate: LogosNotice {
                         Layout.fillWidth: true; severity: LogosNotice.Warning
                         title: "Waiting: " + modelData.kind + " " + root.amountText(modelData.amount, modelData.unit) + " at " + root.mintName(modelData.mint)
-                        message: (modelData.error ? modelData.error + " · " : "") + "The wallet retries this by itself; nothing is lost while it waits."
+                        message: (modelData.error ? modelData.error + " · " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
+                        actions: [ LogosButton { text: "Check now"; compact: true; enabled: !root.busy()
+                                                 onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { root.notify(r.state === "pending" ? "Still under way" : "Done", "") }, function (e) { root.notify("Still waiting", e, true) }) }) } ]
                     }
                 }
                 LogosText {

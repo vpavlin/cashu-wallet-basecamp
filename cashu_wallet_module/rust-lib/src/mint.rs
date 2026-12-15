@@ -87,6 +87,22 @@ impl<'a> MintClient<'a> {
         self.call("POST", "/v1/restore", Some(serde_json::to_value(RestoreRequest { outputs }).map_err(|e| e.to_string())?))
     }
 
+    /// NUT-05: what paying a bolt11 invoice with this mint's coins costs.
+    pub fn melt_quote(&self, request: &str, unit: &str) -> Result<Value, String> {
+        self.call("POST", "/v1/melt/quote/bolt11", Some(serde_json::json!({ "request": request, "unit": unit })))
+    }
+
+    pub fn melt_quote_state(&self, quote: &str) -> Result<Value, String> {
+        self.call("GET", &format!("/v1/melt/quote/bolt11/{quote}"), None)
+    }
+
+    /// Pays the quote's invoice with `inputs`; `outputs` (blank, NUT-08) take back what the
+    /// routing fee didn't use. Answers the quote's state, with `change` once paid.
+    pub fn melt(&self, quote: &str, inputs: &Proofs, outputs: Vec<BlindedMessage>) -> Result<Value, String> {
+        let body = serde_json::json!({ "quote": quote, "inputs": inputs, "outputs": outputs });
+        self.call("POST", "/v1/melt/bolt11", Some(body))
+    }
+
     /// NUT-07: whether coins are spent, by their Y = hash_to_curve(secret).
     pub fn check_state(&self, ys: Vec<PublicKey>) -> Result<CheckStateResponse, String> {
         self.call("POST", "/v1/checkstate", Some(serde_json::to_value(CheckStateRequest { ys }).map_err(|e| e.to_string())?))

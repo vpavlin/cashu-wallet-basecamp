@@ -76,6 +76,17 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     fn job(&self, job: String) -> String;
     /// The mint's active keyset ids, as this wallet sees them. Any module.
     fn keysets(&self, mint: String) -> String;
+    /// What paying a Lightning invoice from `mint` would cost. The user only. A job:
+    /// `{ amount, feeReserve, expiry }`.
+    fn quote_invoice(&self, mint: String, unit: String, invoice: String) -> String;
+    /// Pays a Lightning invoice with coins from `mint`, costing at most `max` with the routing
+    /// fee. The user only. A job: `{ state: done, paid, fee }` or `{ state: pending }`.
+    fn pay_invoice(&self, mint: String, unit: String, invoice: String, max: i64) -> String;
+    /// Moves `amount` to another mint of this wallet over Lightning (the routing fee on top,
+    /// from `from`). The user only. A job: `{ state, paid, fee, minted }`.
+    fn move_sats(&self, from: String, to: String, unit: String, amount: i64) -> String;
+    /// Looks at a waiting operation again now. The user only. A job.
+    fn retry(&self, operation: String) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
@@ -416,6 +427,44 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         self.anyone(|w, _| w.keyset_ids(&mint).map(|ids| json!({ "keysets": ids })))
     }
 
+    fn quote_invoice(&self, mint: String, unit: String, invoice: String) -> String {
+        self.user(|w| {
+            let w = w.clone();
+            self.job_start(USER, move || w.quote_invoice(&mint, &unit, &invoice))
+        })
+    }
+
+    fn pay_invoice(&self, mint: String, unit: String, invoice: String, max: i64) -> String {
+        self.user(|w| {
+            let max = amount(max)?;
+            let w = w.clone();
+            self.job_start(USER, move || {
+                let (op, _) = w.prepare_melt(&mint, &unit, &invoice, max, None)?;
+                w.run(&op)
+            })
+        })
+    }
+
+    fn move_sats(&self, from: String, to: String, unit: String, amount_: i64) -> String {
+        self.user(|w| {
+            let a = amount(amount_)?;
+            let w = w.clone();
+            self.job_start(USER, move || {
+                let (melt, _, q) = w.prepare_move(&from, &to, &unit, a)?;
+                let mut r = w.run(&melt)?;
+                r["reserve"] = q["feeReserve"].clone();
+                Ok(r)
+            })
+        })
+    }
+
+    fn retry(&self, operation: String) -> String {
+        self.user(|w| {
+            let w = w.clone();
+            self.job_start(USER, move || w.run(&operation))
+        })
+    }
+
     /// Opens the wallet under the module's own directory; resumes interrupted operations a
     /// moment later (the host refuses calls to other modules from inside this hook).
     fn on_context_ready(&self, ctx: &RustModuleContext) {
@@ -433,6 +482,16 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                     for op in w.interrupted() {
                         if let Err(e) = w.run(&op) {
                             eprintln!("[cashu_wallet] operation {op} still waits: {e}");
+                        }
+                    }
+                    // A Lightning payment can stay pending for a while: look again every two minutes.
+                    loop {
+                        std::thread::sleep(Duration::from_secs(120));
+                        for op in w.retryable() {
+                            match w.run(&op) {
+                                Ok(_) => emit_changed("wallet"),
+                                Err(e) => eprintln!("[cashu_wallet] operation {op} still waits: {e}"),
+                            }
                         }
                     }
                 });
