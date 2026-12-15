@@ -444,7 +444,18 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     }
 
     fn keysets(&self, mint: String) -> String {
-        self.anyone(|w, _| w.keyset_ids(&mint).map(|ids| json!({ "keysets": ids })))
+        // An app learns a mint's keysets only for a mint it has an active grant at: otherwise
+        // the answer would tell it which mints the wallet uses (round 2, #5).
+        self.anyone(|w, who| {
+            if who != USER {
+                let m = normalize(&mint)?;
+                let has = w.read(|s| s.grants.iter().any(|g| g.app == who && g.mint == m && g.state == GrantState::Active));
+                if !has {
+                    return Err("keysets are shown for a mint this app has a grant at".into());
+                }
+            }
+            w.keyset_ids(&mint).map(|ids| json!({ "keysets": ids }))
+        })
     }
 
     fn quote_invoice(&self, mint: String, unit: String, invoice: String) -> String {

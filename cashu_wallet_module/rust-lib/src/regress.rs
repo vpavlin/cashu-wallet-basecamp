@@ -244,7 +244,10 @@ fn a_restore_that_fails_at_a_mint_is_finished_before_the_next_coins_there() {
     // The next top-up looks the phrase up first, then mints past it.
     mint(&b, &m, 32);
     assert_eq!(bal(&b), 64 + 32);
-    assert!(counter(&b, &m) >= RESTORE_BATCH * RESTORE_GAP_BATCHES);
+    // And the coins made after the lookup are within what the next restore sees.
+    let c = wallet(&d, "c.json", &m);
+    c.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
+    assert_eq!(bal(&c), 64 + 32);
 }
 
 #[test]
@@ -259,6 +262,14 @@ fn counters_are_written_down_batch_by_batch() {
     let r = b.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
     assert_eq!(r["mints"][0]["ok"], false, "{r}");
     assert!(counter(&b, &m) >= RESTORE_BATCH * RESTORE_GAP_BATCHES, "counter {}", counter(&b, &m));
+    // A lookup cut short is finished before any new output, and then rewinds to the phrase's
+    // last coin (round 2, #1).
+    assert!(b.read(|s| s.scan_floor.contains_key(URL)));
+    m.s.lock().unwrap().checkstate_budget = None;
+    mint(&b, &m, 32);
+    assert_eq!(bal(&b), 64 + 32);
+    assert!(b.read(|s| s.scan_floor.is_empty()));
+    assert!(counter(&b, &m) < RESTORE_BATCH, "counter {}", counter(&b, &m));
 }
 
 #[test]
@@ -368,12 +379,12 @@ fn one_restore_at_a_time_and_no_coins_made_meanwhile() {
     let m = Mock::new();
     let w = wallet(&d, "w.json", &m);
     let ws = words(&w);
-    w.restoring.store(true, Ordering::SeqCst);
+    w.s.lock().unwrap().restoring = true;
     assert!(w.restore_from_phrase(&ws, &[URL.into()], true).unwrap_err().contains("already running"));
     m.s.lock().unwrap().auto_pay = true;
     let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
     assert!(w.run(&op).unwrap_err().contains("restore is running"));
-    w.restoring.store(false, Ordering::SeqCst);
+    w.s.lock().unwrap().restoring = false;
     assert_eq!(w.run(&op).unwrap()["state"], "done");
 }
 
@@ -407,4 +418,167 @@ fn reasons_lose_bidi_and_secrets_stay_out_of_debug() {
     let dbg = format!("{s:?}");
     assert!(!dbg.contains(s.words.as_deref().unwrap()), "{dbg}");
     assert!(!dbg.contains(&s.seed));
+}
+
+// ---- round 2 (review of 0.2.1) ----
+
+fn forged(m: &Arc<Mock>, i: usize, amount: u64) -> String {
+    let p: Proof = serde_json::from_value(json!({ "amount": amount, "id": m.id, "secret": format!("forged{i}"), "C": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798" })).unwrap();
+    encode(URL, "sat", &[p]).unwrap()
+}
+
+/// #1: the reviewer's probe, a restore three times over with coins made in between.
+#[test]
+fn coins_made_after_a_restore_are_found_by_the_next_restore() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 64);
+    let b = wallet(&d, "b.json", &m);
+    b.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
+    assert!(counter(&b, &m) < RESTORE_BATCH, "the counter stayed at the lookup's end: {}", counter(&b, &m));
+    mint(&b, &m, 32);
+    assert_eq!(bal(&b), 96);
+    let c = wallet(&d, "c.json", &m);
+    c.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
+    assert_eq!(bal(&c), 96);
+    mint(&c, &m, 1000);
+    let e = wallet(&d, "e.json", &m);
+    let r = e.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
+    assert_eq!(bal(&e), 1096, "{r}");
+    // Each restore of the same phrase into the wallet that has it keeps its counter.
+    let before = counter(&e, &m);
+    e.restore_from_phrase(&words(&a), &[URL.into()], true).unwrap();
+    assert_eq!(counter(&e, &m), before);
+    assert_eq!(bal(&e), 1096);
+}
+
+/// #1: the lookup never rewinds below counters an operation under way holds.
+#[test]
+fn a_lookup_does_not_rewind_below_an_operation_under_way() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 8);
+    // An operation's outputs reserved, never sent (like a swap waiting for its retry).
+    let held = a.outputs(m.id, &[1, 2, 4], false).unwrap();
+    let hi = counter(&a, &m);
+    a.change(|s| {
+        s.ops.push(Op { id: "x".into(), mint: URL.into(), unit: "sat".into(), amount: 7, outputs: held.clone(), kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: USER.into(), grant: None, created_at: 0, error: None });
+        Ok(())
+    })
+    .unwrap();
+    a.rescan_locked(URL).unwrap();
+    assert_eq!(counter(&a, &m), hi);
+}
+
+/// #2: the reviewer's probe: an app hands in forged tokens; the counters come back, and the
+/// coins made after are restorable. After `MAX_REFUSED` refusals the app is turned away.
+#[test]
+fn an_app_with_no_grant_cannot_hide_later_coins_from_restore() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 8);
+    let c0 = counter(&w, &m);
+    for i in 0..MAX_REFUSED {
+        let op = w.receive(&forged(&m, i, 1 << 23), "evil_app", false, "receive", None, None).unwrap();
+        assert!(w.run(&op).is_err());
+        assert_eq!(counter(&w, &m), c0, "a refused receive kept its counters");
+    }
+    assert!(w.receive(&forged(&m, 99, 1 << 23), "evil_app", false, "receive", None, None).unwrap_err().contains("too many"));
+    // The user is not limited by an app's refusals.
+    let op = w.receive(&forged(&m, 100, 8), USER, false, "receive", None, None).unwrap();
+    assert!(w.run(&op).is_err());
+    mint(&w, &m, 64);
+    assert_eq!(bal(&w), 72);
+    let r = wallet(&d, "r.json", &m);
+    let out = r.restore_from_phrase(&words(&w), &[URL.into()], false).unwrap();
+    assert_eq!(bal(&r), 72, "{out}");
+}
+
+/// #2: an app's receive makes at most 64 outputs.
+#[test]
+fn an_apps_receive_makes_few_outputs() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let op = w.receive(&forged(&m, 0, 1 << 23), "some_app", false, "receive", None, None).unwrap();
+    let n = w.read(|s| s.ops.iter().find(|o| o.id == op).unwrap().outputs.len());
+    assert!(n <= 64, "{n}");
+}
+
+/// #2: a spent token handed in gives its counters back too.
+#[test]
+fn a_spent_token_gives_its_counters_back() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 64);
+    let t = a.send(URL, "sat", 16).unwrap()["token"].as_str().unwrap().to_string();
+    let b = wallet(&d, "b.json", &m);
+    let op = b.receive(&t, USER, false, "receive", None, None).unwrap();
+    b.run(&op).unwrap();
+    let c = wallet(&d, "c.json", &m);
+    let op = c.receive(&t, "app", false, "receive", None, None).unwrap();
+    let r = c.run(&op).unwrap();
+    assert_eq!(r["alreadySpent"], true, "{r}");
+    assert_eq!(counter(&c, &m), 0);
+}
+
+/// #2: counters given back below an operation still under way wait until it is done.
+#[test]
+fn given_back_counters_step_back_only_from_the_top() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let a = w.outputs(m.id, &[1, 1], false).unwrap();
+    let b = w.outputs(m.id, &[1, 1, 1], false).unwrap();
+    assert_eq!(counter(&w, &m), 5);
+    w.change(|s| {
+        Wallet::give_back(s, &a);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counter(&w, &m), 5, "stepped back under outputs still held");
+    w.change(|s| {
+        Wallet::give_back(s, &b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counter(&w, &m), 0);
+    assert!(w.read(|s| s.spare.is_empty()));
+    // Another seed's outputs are never given back to this one.
+    let mut other = w.outputs(m.id, &[1], false).unwrap();
+    other[0].seed = Some("someone-else".into());
+    w.change(|s| {
+        Wallet::give_back(s, &other);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counter(&w, &m), 1);
+}
+
+/// #3: outputs made just before a restore switched the seed count as legacy.
+#[test]
+fn outputs_of_a_replaced_seed_are_legacy() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let a = wallet(&d, "a.json", &m);
+    let w = wallet(&d, "w.json", &m);
+    let outs = w.outputs(m.id, &[1, 2], false).unwrap();
+    w.restore_from_phrase(&words(&a), &[URL.into()], true).unwrap();
+    let op = Op { id: "y".into(), mint: URL.into(), unit: "sat".into(), amount: 3, outputs: outs, kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: USER.into(), grant: None, created_at: 0, error: None };
+    w.add_op(op, &[]).unwrap();
+    assert!(w.read(|s| s.ops[0].outputs.iter().all(|o| !o.det)));
+}
+
+/// #3: no outputs from a keyset while it is looked up.
+#[test]
+fn no_outputs_while_a_keyset_is_looked_up() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    w.s.lock().unwrap().scanning.insert(m.id.to_string());
+    assert_eq!(w.outputs(m.id, &[1], false).unwrap_err(), LOOKING_UP);
 }

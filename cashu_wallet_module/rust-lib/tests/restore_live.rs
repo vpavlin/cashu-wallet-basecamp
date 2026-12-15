@@ -116,3 +116,28 @@ fn coins_from_before_the_phrase_are_made_restorable() {
     fresh.restore_from_phrase(&words(&w), &[a.clone()], false).unwrap();
     assert_eq!(bal(&fresh, &a), kept);
 }
+
+/// Round 2, #1: restore, use, restore, use, restore: the coins made after each restore are
+/// found by the next one.
+#[test]
+fn three_restores_in_a_row_find_every_coin() {
+    let Some((a, _)) = env() else { return };
+    let d1 = tempfile::tempdir().unwrap();
+    let w = open(d1.path());
+    let a = w.add_mint(&a, Route::Direct).unwrap()["mint"].as_str().unwrap().to_string();
+    fund(&w, &a, 100);
+    let phrase = words(&w);
+    let mut have = bal(&w, &a);
+    for (i, top_up) in [50u64, 25, 0].into_iter().enumerate() {
+        let d = tempfile::tempdir().unwrap();
+        let next = open(d.path());
+        let r: Value = next.restore_from_phrase(&phrase, &[a.clone()], false).unwrap();
+        assert_eq!(bal(&next, &a), have, "restore {}: {r}", i + 1);
+        if top_up > 0 {
+            fund(&next, &a, top_up);
+            have += top_up;
+            assert_eq!(bal(&next, &a), have);
+        }
+        std::mem::forget(d);
+    }
+}

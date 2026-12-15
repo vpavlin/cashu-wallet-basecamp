@@ -67,6 +67,14 @@ impl SeedInfo {
         SeedInfo { source, words: Some(m.to_string()), seed: hex::encode(m.to_seed("")), created_at: now, confirmed }
     }
 
+    /// A short id of the seed (not secret: a hash of it), written on outputs so a counter is only
+    /// ever given back to the seed it came from.
+    pub fn fingerprint(&self) -> String {
+        use sha2::Digest;
+        let d = sha2::Sha256::digest(format!("cashu-wallet seed id {}", self.seed).as_bytes());
+        hex::encode(&d[..8])
+    }
+
     pub fn bytes(&self) -> Result<[u8; 64], String> {
         let v = hex::decode(&self.seed).map_err(|e| e.to_string())?;
         v.try_into().map_err(|_| "the wallet seed is damaged".to_string())
