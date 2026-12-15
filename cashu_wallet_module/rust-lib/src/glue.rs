@@ -27,8 +27,10 @@ use crate::wallet::{normalize, now_ms, random_id, Route, Wallet, USER};
 
 /// The wallet's own view.
 pub const UI: &str = "cashu_wallet_ui";
-/// Payment methods an app may mint by.
+/// Payment methods an app may mint by (INVARIANTS decision 8).
 pub const APP_MINT_METHODS: [&str; 2] = ["bolt11", "allowance"];
+/// Payment methods the user mints by (INVARIANTS decision 8): Lightning.
+pub const USER_MINT_METHODS: [&str; 1] = ["bolt11"];
 /// The wallet app's backend module (Basecamp runs a view's backend as `<app>_backend` and lets
 /// only that view call it), which forwards the view's calls here.
 pub const UI_BACKEND: &str = "cashu_wallet_ui_backend";
@@ -410,6 +412,9 @@ impl CashuWalletModule for CashuWalletModuleImpl {
     fn prepare_mint(&self, mint: String, method: String, unit: String, amount_: i64) -> String {
         self.anyone(|w, who| {
             let a = amount(amount_)?;
+            if who == USER && !USER_MINT_METHODS.contains(&method.as_str()) {
+                return Err(format!("the wallet tops up only by {}", USER_MINT_METHODS.join(" or ")));
+            }
             if who != USER {
                 // Apps mint by Lightning, or by an allowance (the private-AI connector): other
                 // methods (on-chain, BOLT12) aren't something an app needs (round 6, #1).
@@ -581,6 +586,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                     std::thread::sleep(Duration::from_secs(3));
                     w.prune();
                     w.expire_quotes();
+                    w.check_held();
                     for op in w.interrupted() {
                         if let Err(e) = w.run(&op) {
                             eprintln!("[cashu_wallet] operation {op} still waits: {e}");
@@ -591,6 +597,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                         std::thread::sleep(Duration::from_secs(120));
                         // Invoices that expired unpaid go (round 4, #7).
                         w.expire_quotes();
+                        w.check_held();
                         for op in w.retryable() {
                             match w.run(&op) {
                                 Ok(_) => emit_changed("wallet"),

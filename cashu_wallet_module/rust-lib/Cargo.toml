@@ -31,3 +31,7 @@ panic = "unwind"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# Tests (the fuzzer above all) spend their time in secp256k1: optimise dependencies only.
+[profile.dev.package."*"]
+opt-level = 2

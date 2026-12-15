@@ -48,12 +48,16 @@ fn invoice(w: &Wallet, b: &str, amount: u64) -> String {
 fn no_signed_in_pool(w: &Wallet, k: &str, signed: u32) -> bool {
     w.read(|s| s.spare.get(k).is_none_or(|x| x.iter().all(|c| *c >= signed)))
 }
+fn elsewhere(w: &Wallet, mint: &str) -> bool {
+    w.read(|s| s.mints[mint].elsewhere)
+}
 fn words(w: &Wallet) -> String {
     w.backup_phrase().unwrap()["words"].as_str().unwrap().to_string()
 }
 
 /// p1: a payment whose blank outputs the mint signed before (CDK: "Invoice already paid or
-/// pending") gives none of them back, looks the phrase up, and the next payment goes through.
+/// pending") gives none of them back and marks the mint "phrase used elsewhere" (decision 4);
+/// after Skip ahead the next payment goes through.
 #[test]
 fn p1_a_payment_past_signed_blank_outputs_goes_through() {
     let Some((a, b)) = env() else { return };
@@ -64,7 +68,7 @@ fn p1_a_payment_past_signed_blank_outputs_goes_through() {
     let k = active(&w, &a);
     let signed = ctr(&w, &k);
     set_ctr(&w, &k, 0);
-    let mut paid = false;
+    let (mut paid, mut marked) = (false, false);
     for i in 0..3 {
         let inv = invoice(&w, &b, 50);
         let (op, _) = w.prepare_melt(&a, "sat", &inv, 1000, None).unwrap();
@@ -75,7 +79,12 @@ fn p1_a_payment_past_signed_blank_outputs_goes_through() {
             paid = true;
             break;
         }
+        if elsewhere(&w, &a) {
+            w.skip_ahead(&a).unwrap();
+            marked = true;
+        }
     }
+    assert!(marked, "the mint wasn't marked");
     assert!(paid, "the mint stayed stuck");
     assert!(ctr(&w, &k) >= signed);
     // Paid 50 plus a routing fee; the failed attempts' coins came back.
@@ -83,7 +92,7 @@ fn p1_a_payment_past_signed_blank_outputs_goes_through() {
     assert!((900..=950).contains(&left), "balance {left}");
 }
 
-/// p1b: a counter moved back by 7 heals the same way.
+/// p1b: a counter moved back by 7: the same, marked, then Skip ahead.
 #[test]
 fn p1b_a_payment_past_a_few_signed_counters_goes_through() {
     let Some((a, b)) = env() else { return };
@@ -103,6 +112,9 @@ fn p1b_a_payment_past_a_few_signed_counters_goes_through() {
         let (op, _) = w.prepare_melt(&a, "sat", &inv, 1000, None).unwrap();
         if w.run(&op).is_ok_and(|v| v["state"] == "done") {
             done += 1;
+        }
+        if elsewhere(&w, &a) {
+            w.skip_ahead(&a).unwrap();
         }
         assert!(no_signed_in_pool(&w, &k, signed));
     }
@@ -144,7 +156,8 @@ fn p2_concurrent_refusals_leave_no_gap_a_restore_cannot_cross() {
 }
 
 /// p3: a good token received with outputs the mint signed before ("Duplicate outputs") is
-/// received past them, never dropped; a send the same way.
+/// kept, the mint marked (decision 4); after Skip ahead it is received, never dropped. A send
+/// the same way.
 #[test]
 fn p3_a_good_token_is_received_past_signed_outputs() {
     let Some((a, _)) = env() else { return };
@@ -164,12 +177,21 @@ fn p3_a_good_token_is_received_past_signed_outputs() {
     eprintln!("send: {s:?}");
     assert!(no_signed_in_pool(&w, &k, signed));
     let sent = s.is_ok_and(|v| v["state"] == "done");
+    if elsewhere(&w, &a) {
+        w.skip_ahead(&a).unwrap();
+    }
     set_ctr(&w, &k, signed - 20);
     let op = w.receive(&tok, USER, false, "receive", None, None).unwrap();
     let before = bal(&w, &a);
-    let r = w.run(&op);
-    eprintln!("receive: {r:?}");
-    let r = r.unwrap();
+    let r = match w.run(&op) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("receive: {e}");
+            assert!(e.contains("Skip ahead") && elsewhere(&w, &a), "{e}");
+            w.skip_ahead(&a).unwrap();
+            w.run(&op).unwrap()
+        }
+    };
     assert_eq!(r["state"], "done");
     assert!(no_signed_in_pool(&w, &k, signed));
     // The token, less the mint's input fee, came in (the send cost 3 plus its own fee).
@@ -186,7 +208,7 @@ fn p3_a_good_token_is_received_past_signed_outputs() {
 }
 
 /// p4: a paid top-up whose outputs the mint signed before ("Invoice already paid or pending")
-/// looks the phrase up and mints past them; the quote doesn't stay unclaimed.
+/// marks the mint (decision 4) and keeps the quote; after Skip ahead it mints.
 #[test]
 fn p4_a_top_up_mints_past_signed_outputs() {
     let Some((a, _)) = env() else { return };
@@ -206,6 +228,8 @@ fn p4_a_top_up_mints_past_signed_outputs() {
             done = true;
             break;
         }
+        assert!(elsewhere(&w, &a));
+        w.skip_ahead(&a).unwrap();
     }
     assert!(done, "the paid quote stayed unclaimed");
     assert_eq!(bal(&w, &a), 1100);
@@ -221,7 +245,20 @@ fn p5_a_paid_top_up_keeps_its_mint() {
     let a = add(&w, &a);
     let (op, _) = w.prepare_mint(&a, "bolt11", "sat", 100, USER).unwrap();
     w.mint_invoice(&op).unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(2)); // the fake backend pays it
+    // The fake backend pays it, after a moment (wait for it: a remove while it is still
+    // unpaid rightly goes through).
+    let q = w.read(|s| match &s.ops[0].kind {
+        OpKind::Mint { quote: Some(q), .. } => q.clone(),
+        _ => unreachable!(),
+    });
+    let net = Direct::default();
+    let c = crate::mint::MintClient::new(&net, &a, "p5");
+    for _ in 0..30 {
+        if c.mint_quote_state("bolt11", &q).is_ok_and(|v| crate::mint::quote_paid(&v, 100)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
     assert!(w.remove_mint(&a, false).is_err());
     assert!(w.remove_mint(&a, true).is_err());
     assert_eq!(w.read(|s| s.ops.len()), 1);

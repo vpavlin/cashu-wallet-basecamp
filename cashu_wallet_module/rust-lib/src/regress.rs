@@ -73,7 +73,7 @@ impl Http for Mock {
         let b: Value = body.map(|b| serde_json::from_slice(b).unwrap()).unwrap_or(Value::Null);
         let mut s = self.s.lock().unwrap();
         match (method, path.as_str()) {
-            ("GET", "/v1/info") => okj(json!({ "name": "mock" })),
+            ("GET", "/v1/info") => okj(json!({ "name": "mock", "nuts": { "7": { "supported": true }, "9": { "supported": true }, "12": { "supported": true } } })),
             ("GET", "/v1/keysets") => okj(json!({ "keysets": [{ "id": self.id, "unit": "sat", "active": true, "input_fee_ppk": 0 }] })),
             ("GET", p) if p.starts_with("/v1/keys/") => okj(json!({ "keysets": [{ "id": self.id, "unit": "sat", "keys": self.keys }] })),
             ("POST", "/v1/mint/quote/bolt11") => {
@@ -279,7 +279,7 @@ fn counters_are_written_down_batch_by_batch() {
 }
 
 #[test]
-fn outputs_the_mint_already_signed_are_looked_up_and_minted_past() {
+fn outputs_the_mint_already_signed_mark_the_mint_until_skip_ahead() {
     let d = tempfile::tempdir().unwrap();
     let m = Mock::new();
     let a = wallet(&d, "a.json", &m);
@@ -293,9 +293,20 @@ fn outputs_the_mint_already_signed_are_looked_up_and_minted_past() {
         Ok(())
     })
     .unwrap();
-    let r = mint(&b, &m, 32);
+    // Decision 4: the mint had signed our fresh outputs, so the phrase is in use elsewhere. The
+    // wallet stops, says so, and keeps the paid quote; no automatic lookup.
+    m.s.lock().unwrap().auto_pay = true;
+    let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 32, USER).unwrap();
+    let e = b.run(&op).unwrap_err();
+    assert!(e.contains(ELSEWHERE_NOTICE), "{e}");
+    assert!(b.read(|s| s.mints[URL].elsewhere && s.ops.iter().any(|o| o.id == op)));
+    assert_eq!(b.overview()["mints"][0]["elsewhere"], true);
+    assert_eq!(b.overview()["mints"][0]["canSkip"], true);
+    b.skip_ahead(URL).unwrap();
+    assert!(b.read(|s| !s.mints[URL].elsewhere));
+    let r = b.run(&op).unwrap();
     assert_eq!(r["state"], "done", "{r}");
-    assert_eq!(bal(&b), 64 + 32, "{r} {:?}", b.read(|s| s.history.iter().map(|h| (h.kind.clone(), h.amount)).collect::<Vec<_>>()));
+    assert_eq!(bal(&b), 32);
     assert_eq!(m.s.lock().unwrap().quotes.values().filter(|(_, st)| st == "PAID").count(), 0);
 }
 
@@ -614,6 +625,10 @@ fn a_good_token_is_never_dropped_for_signed_outputs() {
     let signed = counter(&w, &m);
     set_counter(&w, &m, signed - 20);
     let op = w.receive(&t, USER, false, "receive", None, None).unwrap();
+    // Decision 4: the token stays, the mint is marked; after Skip ahead it is received.
+    assert!(w.run(&op).unwrap_err().contains(ELSEWHERE_NOTICE));
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)));
+    w.skip_ahead(URL).unwrap();
     let r = w.run(&op).unwrap();
     assert_eq!(r["state"], "done", "{r}");
     assert_eq!(bal(&w), 1077);
@@ -666,7 +681,7 @@ fn given_back_counters_are_used_lowest_first() {
 #[test]
 fn counters_at_stake_are_capped_below_the_restore_gap() {
     assert!(MAX_UNSETTLED < (RESTORE_BATCH * RESTORE_GAP_BATCHES) as usize);
-    assert!(MAX_UNSETTLED_APPS + 64 + SPLIT_MOST + 7 + 64 <= MAX_UNSETTLED, "the user's largest send must fit");
+    assert!(MAX_UNSETTLED_APPS + 30 + SPLIT_MOST + 7 + 40 <= MAX_UNSETTLED, "the user's largest send must fit");
     let d = tempfile::tempdir().unwrap();
     let m = Mock::new();
     let w = wallet(&d, "w.json", &m);
@@ -1413,6 +1428,16 @@ mod round5 {
         w.add_mint(URL, Route::Tor).unwrap();
         w
     }
+    /// What round 5's `need_lookup` did: a lookup due at the mint, from the counters as they are.
+    fn floor_lookup(w: &Wallet, m: &Arc<Mock>) {
+        let k = m.id.to_string();
+        w.change(|s| {
+            let c = s.counters.get(&k).copied().unwrap_or(0);
+            s.scan_floor.entry(URL.to_string()).or_default().insert(k.clone(), c);
+            Ok(())
+        })
+        .unwrap();
+    }
     fn grant(w: &Wallet) -> String {
         let g = w.request_grant("app", URL, "sat", 50, "day", "x").unwrap();
         w.decide_grant(&g.id, GrantState::Active).unwrap();
@@ -1479,34 +1504,19 @@ mod round5 {
         assert_eq!(bal(&w), before);
     }
 
-    /// #2 (probe B): a mint whose info says it serves no NUT-09 never wedges the wallet with
-    /// lost counters: nothing is kept as lost there, and sends work again once its swaps do.
+    /// INVARIANTS decisions 5/6 (replaces round 5's "a mint without restore never wedges"): a
+    /// mint whose info doesn't say it serves NUT-09 (or NUT-07, NUT-12) is refused up front, with
+    /// the reason.
     #[test]
-    fn a_mint_without_restore_never_wedges() {
+    fn a_mint_without_restore_is_refused() {
         let d = tempfile::tempdir().unwrap();
         let m = Mock::new();
         let h = wrap(&m);
         h.no_info9.store(true, Ordering::SeqCst);
-        h.no_restore.store(true, Ordering::SeqCst);
-        let w = on(&d, "w.json", &h);
-        assert_eq!(w.read(|s| s.mints[URL].nut09), Some(false));
-        let src = wallet(&d, "src.json", &m);
-        mint(&src, &m, 64);
-        let t = src.send(URL, "sat", 64).unwrap()["token"].as_str().unwrap().to_string();
-        let op = w.receive(&t, "some_app", false, "receive", None, None).unwrap();
-        w.run(&op).unwrap();
-        h.refuse_swap.store(true, Ordering::SeqCst);
-        for _ in 0..60 {
-            let e = w.send(URL, "sat", 1).unwrap_err();
-            assert!(!e.starts_with("busy"), "{e}");
-        }
-        let k = m.id.to_string();
-        assert!(w.read(|s| s.lost.get(&k).is_none_or(|l| l.is_empty())));
-        h.refuse_swap.store(false, Ordering::SeqCst);
-        assert!(w.send(URL, "sat", 1).unwrap()["token"].is_string());
-        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
-        m.s.lock().unwrap().auto_pay = true;
-        assert_eq!(w.run(&op).unwrap()["state"], "done");
+        let w = Wallet::open(d.path().join("w.json"), h.clone(), h.clone(), Arc::new(|_: &str| {})).unwrap();
+        let e = w.add_mint(URL, Route::Tor).unwrap_err();
+        assert!(e.contains("NUT-09") && e.contains("NUT-07") && e.contains("not adding it"), "{e}");
+        assert!(w.read(|s| s.mints.is_empty()));
     }
 
     /// Round 6: one 404 to a restore request doesn't mark a mint as serving no NUT-09 for good
@@ -1522,7 +1532,6 @@ mod round5 {
         h.refuse_swap.store(true, Ordering::SeqCst);
         let _ = w.send(URL, "sat", 3);
         let _ = w.send(URL, "sat", 3);
-        assert_ne!(w.read(|s| s.mints[URL].nut09), Some(false));
         assert!(w.read(|s| s.lost.get(&m.id.to_string()).is_some_and(|l| !l.is_empty())));
         assert!(w.read(|s| s.mints[URL].notice.clone().unwrap_or_default().contains("Skip ahead")));
     }
@@ -1554,8 +1563,7 @@ mod round5 {
         assert!(w.skip_ahead(URL).is_err());
         assert!(w.read(|s| s.lost.contains_key(&k)));
         h.restore500.store(false, Ordering::SeqCst);
-        let r = w.skip_ahead(URL).unwrap();
-        assert_eq!(r["jumped"], false, "{r}");
+        w.skip_ahead(URL).unwrap();
         assert!(w.read(|s| !s.lost.contains_key(&k)));
         assert!(w.change(|s| Wallet::make_outputs(s, id, &[1; 10], false, USER)).is_ok());
     }
@@ -1620,10 +1628,10 @@ mod round5 {
         assert_eq!(counter(&b, &m), base + 900);
     }
 
-    /// Round 6, #2: a lookup that keeps failing (the mint has no /v1/restore) blocks new outputs
+    /// Round 6, #2: a lookup that keeps failing (the mint's /v1/restore fails) blocks new outputs
     /// there, invoices included, and says so; a send of coins as they are goes through. Skip
-    /// ahead moves the counter far ahead (the mint can't say what it signed), and the mint takes
-    /// new operations again.
+    /// ahead needs the mint to answer (no jump without it any more: every mint serves NUT-09),
+    /// then the mint takes new operations again.
     #[test]
     fn a_failing_lookup_blocks_until_skip_ahead() {
         let d = tempfile::tempdir().unwrap();
@@ -1631,14 +1639,9 @@ mod round5 {
         let h = wrap(&m);
         let w = on(&d, "w.json", &h);
         mint(&w, &m, 64);
-        let ks: BTreeSet<String> = BTreeSet::from([m.id.to_string()]);
         let c0 = counter(&w, &m);
-        w.change(|s| {
-            Wallet::need_lookup(s, URL, &ks);
-            Ok(())
-        })
-        .unwrap();
-        h.no_restore.store(true, Ordering::SeqCst);
+        floor_lookup(&w, &m);
+        h.restore500.store(true, Ordering::SeqCst);
         // Coins handed over as they are need no outputs, so no lookup.
         let coin = w.read(|s| u64::from(s.mints[URL].proofs[0].amount));
         assert!(w.send(URL, "sat", coin).unwrap()["token"].is_string());
@@ -1649,10 +1652,11 @@ mod round5 {
         assert!(w.read(|s| s.mints[URL].notice.clone().unwrap_or_default().starts_with(LOOKUP_NOTICE)));
         assert!(w.read(|s| s.scan_floor.contains_key(URL)), "no automatic fallback");
         assert_eq!(w.overview()["mints"][0]["canSkip"], true);
-        let r = w.skip_ahead(URL).unwrap();
-        assert_eq!(r["jumped"], true, "{r}");
-        assert!(counter(&w, &m) >= c0 + SKIP_JUMP);
-        assert!(w.read(|s| s.scan_floor.is_empty() && s.mints[URL].notice.clone().unwrap_or_default().contains("can't be brought back")));
+        assert!(w.skip_ahead(URL).unwrap_err().contains("couldn't be asked"));
+        h.restore500.store(false, Ordering::SeqCst);
+        w.skip_ahead(URL).unwrap();
+        assert!(counter(&w, &m) >= c0);
+        assert!(w.read(|s| s.scan_floor.is_empty() && s.mints[URL].notice.is_none()));
         m.s.lock().unwrap().auto_pay = true;
         let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
         assert_eq!(w.run(&op).unwrap()["state"], "done");
@@ -1668,15 +1672,15 @@ mod round5 {
         mint(&a, &m, 64);
         let c0 = counter(&a, &m);
         sign_many(&a, &m, c0, 250, 250);
-        let ks: BTreeSet<String> = BTreeSet::from([m.id.to_string()]);
         a.change(|s| {
-            Wallet::need_lookup(s, URL, &ks);
+            Wallet::mark_elsewhere(s, URL);
             Ok(())
         })
         .unwrap();
-        let r = a.skip_ahead(URL).unwrap();
-        assert_eq!(r["jumped"], false);
+        assert!(a.prepare_mint(URL, "bolt11", "sat", 8, USER).is_ok(), "an invoice needs no outputs");
+        a.skip_ahead(URL).unwrap();
         assert_eq!(counter(&a, &m), c0 + 250);
+        assert!(a.read(|s| !s.mints[URL].elsewhere));
         m.s.lock().unwrap().auto_pay = true;
         let (op, _) = a.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
         assert_eq!(a.run(&op).unwrap()["state"], "done");
@@ -1972,7 +1976,10 @@ mod round5 {
             b.restore_from_phrase(&words(&a), &[URL.to_string()], true).unwrap();
             m.s.lock().unwrap().auto_pay = true;
             assert!(b.prepare_mint(URL, "bolt11", "sat", 8, USER).is_err());
-            assert_eq!(b.skip_ahead(URL).unwrap()["jumped"], true);
+            // No jump without the mint's answer any more (decision 3: nothing is given up blind).
+            assert!(b.skip_ahead(URL).is_err());
+            h.no_restore.store(false, Ordering::SeqCst);
+            b.skip_ahead(URL).unwrap();
             let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
             assert_eq!(b.run(&op).unwrap()["state"], "done");
         }
@@ -2016,4 +2023,46 @@ mod round5 {
             assert_eq!(bal(&w), before + 8);
         }
     }
+}
+
+// ---- invariants hardening (0.2.7, docs/INVARIANTS.md) ----
+
+/// K7: a keyset whose NUT-13 derivation input (for a 00… id, its first 8 bytes mod 2^31-1)
+/// equals that of a keyset the wallet uses is refused: at another mint, and in another unit at
+/// the same mint. A mint could pick such an id to learn another mint's coin secrets.
+#[test]
+fn a_keyset_with_a_colliding_derivation_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let b = m.id.to_bytes();
+    let v = u64::from_be_bytes(b[..8].try_into().unwrap()) + 0x7FFF_FFFF;
+    let id2 = Id::from_str(&hex::encode(v.to_be_bytes())).unwrap();
+    assert_ne!(id2, m.id);
+    assert_eq!(u32::from(id2), u32::from(m.id), "the same derivation input");
+    let ks = |id: Id, unit: &str| -> KeySetInfo { serde_json::from_value(json!({ "id": id, "unit": unit, "active": true, "input_fee_ppk": 0 })).unwrap() };
+    let e = w.read(|s| Wallet::no_collision(s, "https://other.test", &[ks(id2, "sat")])).unwrap_err();
+    assert!(e.contains("same coin secrets"), "{e}");
+    assert!(w.read(|s| Wallet::no_collision(s, URL, &[ks(m.id, "sat"), ks(id2, "usd")])).is_err(), "another unit at the same mint");
+    assert!(w.read(|s| Wallet::no_collision(s, URL, &[ks(m.id, "sat")])).is_ok());
+}
+
+/// Decision 9: a received coin carrying a DLEQ proof that doesn't prove the mint's key is
+/// refused before anything is asked of the mint; coins without one are taken (and checked by
+/// the swap).
+#[test]
+fn a_token_with_a_bad_dleq_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let a = wallet(&d, "a.json", &m);
+    mint(&a, &m, 8);
+    let mut p = a.read(|s| s.mints[URL].proofs[0].clone());
+    let one = "0000000000000000000000000000000000000000000000000000000000000001";
+    p.dleq = Some(serde_json::from_value(json!({ "e": one, "s": one, "r": one })).unwrap());
+    let t = cashu::nuts::Token::new(cashu::mint_url::MintUrl::from_str(URL).unwrap(), vec![p], None, cashu::nuts::CurrencyUnit::Sat).to_string();
+    let swaps = m.swaps.load(Ordering::SeqCst);
+    let e = w.receive(&t, USER, false, "receive", None, None).unwrap_err();
+    assert!(e.contains("doesn't prove the mint's key"), "{e}");
+    assert_eq!(m.swaps.load(Ordering::SeqCst), swaps);
 }
