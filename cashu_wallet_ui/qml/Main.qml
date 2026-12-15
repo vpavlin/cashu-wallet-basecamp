@@ -944,6 +944,14 @@ Item {
                                 color: root.cSec; font.pixelSize: Theme.typography.secondaryText
                                 text: (modelData.units || []).map(function (u) { return root.amountText((modelData.balances || {})[u] || 0, u) }).join("  ·  ") + "  ·  " + modelData.coins + (modelData.coins === 1 ? " coin" : " coins")
                             }
+                            // Something to know about this mint (a phrase lookup that couldn't finish,
+                            // no restore support): plain text, from the wallet itself.
+                            LogosText {
+                                visible: !!modelData.notice
+                                textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                color: root.cWarn; font.pixelSize: Theme.typography.secondaryText
+                                text: modelData.notice || ""
+                            }
                             Repeater {
                                 model: modelData.pending || []
                                 delegate: LogosText { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
