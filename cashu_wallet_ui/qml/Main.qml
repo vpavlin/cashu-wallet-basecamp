@@ -57,6 +57,8 @@ Item {
     property bool restoring: false
     property string restoreNote: ""
     property bool restoreNoteBad: false
+    property string restoreWarn: ""          // mints not reached: a warning beside what did work
+    property bool restoreMintsEdited: false  // the user's own list is never refilled under them
     property bool upgrading: false
     function backup() { return st.backup || ({ needed: false, legacyCoins: 0, legacyAmount: {} }) }
     function words(t) { return String(t || "").trim().toLowerCase().split(/\s+/).filter(function (w) { return w.length > 0 }) }
@@ -71,6 +73,23 @@ Item {
         })
     }
     function hidePhrase() { phraseWords = ""; check1.text = ""; check2.text = "" }
+    // The phrase in the clipboard: taken out again after a minute, if it's still there (S6).
+    function copyPhrase() {
+        clip.text = phraseWords; clip.selectAll(); clip.copy(); clip.text = ""
+        clipClear.phrase = phraseWords; clipClear.restart()
+        notify("Phrase copied", "Paste it only where you keep it safe. The clipboard is cleared in a minute.", "wait")
+    }
+    function clearClipboard(phrase) {
+        clip.text = ""; clip.paste()
+        if (phrase !== "" && words(clip.text).join(" ") === words(phrase).join(" ")) { clip.text = " "; clip.selectAll(); clip.copy() }
+        clip.text = ""
+    }
+    function prefillRestoreMints() {
+        if (!restoreMintsEdited && !restoreMints.activeFocus) {
+            var t = knownMints().join("\n")
+            if (restoreMints.text !== t) restoreMints.text = t
+        }
+    }
     function checked() {
         var w = words(phraseWords)
         return w.length > 0 && words(check1.text)[0] === w[checkAt[0]] && words(check2.text)[0] === w[checkAt[1]]
@@ -91,20 +110,27 @@ Item {
     function hasCoins() { return accounts().some(function (a) { return a.amount > 0 }) || pendingOut().length > 0 }
     function restore() {
         var ms = String(restoreMints.text).split(/[\s,]+/).filter(function (u) { return u.length > 0 })
-        restoring = true; restoreNote = ""; restoreNoteBad = false
-        call("restore_from_phrase", [words(restoreWords.text).join(" "), JSON.stringify(ms), hasCoins()], function (v) {
+        var phrase = words(restoreWords.text).join(" ")
+        // The words don't stay on screen, whatever the answer (S6).
+        restoreWords.text = ""
+        restoring = true; restoreNote = ""; restoreNoteBad = false; restoreWarn = ""
+        call("restore_from_phrase", [phrase, JSON.stringify(ms), hasCoins()], function (v) {
             track(v, "Restore", function (r) {
                 restoring = false
-                var found = 0, bad = []
+                var found = 0, held = 0, bad = []
                 ;(r.mints || []).forEach(function (m) {
                     if (!m.ok) bad.push(shortUrl(m.mint) + ": " + m.error)
-                    else for (var u in (m.restored || {})) if (u === "sat") found += Number(m.restored[u])
+                    else {
+                        for (var u in (m.restored || {})) if (u === "sat") found += Number(m.restored[u])
+                        held += Number(m.held || 0)
+                    }
                 })
-                restoreNoteBad = bad.length > 0
-                restoreNote = (found > 0 ? "Restored " + amountText(found, "sat") + "." : "No unspent coins of this phrase at these mints.")
-                            + (bad.length ? " Not reached: " + bad.join("; ") + ". Try those again later." : "")
-                if (!bad.length) restoreWords.text = ""
-            }, function (e) { restoring = false; restoreNote = e; restoreNoteBad = true })
+                restoreNoteBad = false
+                restoreNote = (found > 0 ? "Restored " + amountText(found, "sat") + "." : (bad.length ? "Nothing restored yet." : "No unspent coins of this phrase at these mints."))
+                            + (held > 0 ? " " + held + (held === 1 ? " coin is" : " coins are") + " held in a payment under way at a mint; restore again later to get them if it fails." : "")
+                restoreWarn = bad.length ? "Not reached: " + bad.join("; ") + ". Restore again later to look there; the phrase is already this wallet's." : ""
+                restoreMintsEdited = false; prefillRestoreMints()
+            }, function (e) { restoring = false; restoreNote = e; restoreNoteBad = true; restoreWords.text = phrase })
         })
     }
     function makeRestorable() {
@@ -175,7 +201,7 @@ Item {
     function later(e) { e = String(e || ""); return e.indexOf("looked at again later") >= 0 || e.indexOf("under way") >= 0 }
     function refresh() {
         call("status", [], function (v) {
-            if (v && v.ok) { st = v; loaded = true; loadError = "" }
+            if (v && v.ok) { st = v; loaded = true; loadError = ""; prefillRestoreMints() }
             else if (!loaded) loadError = v && v.error ? v.error : "The wallet module did not answer."
         })
     }
@@ -307,6 +333,9 @@ Item {
     }
 
     Timer { interval: 3000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
+    // A hidden editor that copies to and reads from the clipboard (Qt Quick has no clipboard API).
+    TextEdit { id: clip; visible: false; width: 0; height: 0 }
+    Timer { id: clipClear; interval: 60000; property string phrase: ""; onTriggered: root.clearClipboard(phrase) }
     Timer { interval: 500; repeat: true; running: root.busy(); onTriggered: root.pollJobs() }
     Timer { interval: 5000; repeat: true; running: true; onTriggered: root.expireCalls() }
     Connections {
@@ -366,6 +395,8 @@ Item {
         LogosTabBar {
             id: tabs
             Layout.fillWidth: true
+            // The phrase is kept only while the Backup tab is open (S6).
+            onCurrentIndexChanged: if (currentIndex !== 6) root.hidePhrase()
             LogosTabButton { text: "Wallet" }
             LogosTabButton { text: "Receive" }
             LogosTabButton { text: "Send" }
@@ -944,7 +975,7 @@ Item {
                         RowLayout {
                             visible: root.phraseWords !== ""
                             spacing: Theme.spacing.small
-                            LogosCopyButton { value: root.phraseWords; onCopied: root.notify("Phrase copied", "Paste it only where you keep it safe, then clear the clipboard.", "wait") }
+                            LogosButton { text: "Copy"; compact: true; onClicked: root.copyPhrase() }
                             LogosButton { text: "Hide"; compact: true; onClicked: root.hidePhrase() }
                         }
                         ColumnLayout {
@@ -987,7 +1018,10 @@ Item {
                         LogosTextArea { id: restoreWords; Layout.fillWidth: true; Layout.preferredHeight: 72; wrapMode: TextArea.Wrap; placeholderText: "word1 word2 word3 …" }
                         PhraseView { visible: root.words(restoreWords.text).length > 0; words: root.words(restoreWords.text) }
                         LogosText { textFormat: Text.PlainText; text: "Mints"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
-                        LogosTextArea { id: restoreMints; Layout.fillWidth: true; Layout.preferredHeight: 96; wrapMode: TextArea.WrapAnywhere; text: root.knownMints().join("\n") }
+                        LogosTextArea { id: restoreMints; Layout.fillWidth: true; Layout.preferredHeight: 96; wrapMode: TextArea.WrapAnywhere
+                                        // Filled once from the wallet's mints; the user's edits are never overwritten (GUI a).
+                                        Component.onCompleted: root.prefillRestoreMints()
+                                        onActiveFocusChanged: if (activeFocus) root.restoreMintsEdited = true }
                         LogosNotice {
                             visible: root.hasCoins()
                             Layout.fillWidth: true; severity: LogosNotice.Warning
@@ -999,7 +1033,8 @@ Item {
                             enabled: !root.restoring && [12, 15, 18, 21, 24].indexOf(root.words(restoreWords.text).length) >= 0 && restoreMints.text.trim().length > 8
                             onClicked: root.restore()
                         }
-                        StatusLine { busy: root.restoring; text: root.restoring ? "Asking the mints… (over Tor this can take a few minutes)" : root.restoreNote; color: root.restoreNoteBad ? root.cBad : root.cSec }
+                        StatusLine { busy: root.restoring; text: root.restoring ? "Asking the mints… (over Tor this can take a few minutes)" : root.restoreNote; color: root.restoreNoteBad ? root.cBad : (root.restoreNote.indexOf("Restored") === 0 ? root.cGood : root.cSec) }
+                        StatusLine { visible: !root.restoring && root.restoreWarn !== ""; text: root.restoreWarn; color: root.cWarn }
                     }
                 }
             }
