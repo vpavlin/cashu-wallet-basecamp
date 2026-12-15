@@ -335,7 +335,7 @@ Item {
     Timer { interval: 3000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.refresh() }
     // A hidden editor that copies to and reads from the clipboard (Qt Quick has no clipboard API).
     TextEdit { id: clip; visible: false; width: 0; height: 0 }
-    Timer { id: clipClear; interval: 60000; property string phrase: ""; onTriggered: root.clearClipboard(phrase) }
+    Timer { id: clipClear; interval: 60000; property string phrase: ""; onTriggered: { root.clearClipboard(phrase); phrase = "" } }
     Timer { interval: 500; repeat: true; running: root.busy(); onTriggered: root.pollJobs() }
     Timer { interval: 5000; repeat: true; running: true; onTriggered: root.expireCalls() }
     Connections {
