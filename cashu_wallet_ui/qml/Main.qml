@@ -952,6 +952,22 @@ Item {
                                 color: root.cWarn; font.pixelSize: Theme.typography.secondaryText
                                 text: modelData.notice || ""
                             }
+                            // The way out of a mint whose phrase lookup keeps failing: move past what
+                            // the phrase used there. Coins it finds are not taken in (a restore does).
+                            RowLayout {
+                                visible: !!modelData.canSkip
+                                spacing: Theme.spacing.small
+                                LogosButton {
+                                    text: "Skip ahead"; compact: true; enabled: !root.busy()
+                                    onClicked: root.call("skip_ahead", [modelData.url], function (v) {
+                                        root.track(v, "Skip ahead", function (r) {
+                                            root.notify(r.jumped ? "Skipped far ahead" : "Skipped ahead", r.jumped ? "This mint can't say which coins the phrase made there; coins from another device can't come back from it." : "New coins at this mint start past the ones the phrase made before.")
+                                        }, function (e) { root.notify("Couldn't skip ahead", e, true) })
+                                    })
+                                }
+                                LogosText { textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
+                                            text: "New operations here start past what the recovery phrase used. Restore the phrase later to take in coins from another device." }
+                            }
                             Repeater {
                                 model: modelData.pending || []
                                 delegate: LogosText { textFormat: Text.PlainText; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
