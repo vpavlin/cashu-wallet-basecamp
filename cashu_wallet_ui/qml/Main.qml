@@ -30,6 +30,9 @@ Item {
     property string sentToken: ""
     property string invoice: ""
     property string invoiceOp: ""
+    property string topStep: ""         // "invoice" or "check" while the mint is being asked
+    property string topNote: ""         // the top-up card's own status line (errors, "not paid yet")
+    property bool topNoteBad: false
 
     // ── core calls ──
     function parse(raw) {
@@ -69,10 +72,10 @@ Item {
         })
     }
     // Starts a job and runs `then(result)` / shows its error when it ends.
-    function track(v, what, then) {
-        if (!v || !v.ok) { toast((v && v.error) ? v.error : what + ": no answer"); return }
+    function track(v, what, then, fail) {
+        if (!v || !v.ok) { var e = (v && v.error) ? v.error : what + ": no answer"; if (fail) fail(e); else toast(e); return }
         if (!v.job) { if (then) then(v); refresh(); return }
-        var j = Object.assign({}, jobs); j[v.job] = { what: what, then: then }; jobs = j
+        var j = Object.assign({}, jobs); j[v.job] = { what: what, then: then, fail: fail }; jobs = j
     }
     function pollJobs() {
         for (var id in jobs) (function (id) {
@@ -80,6 +83,7 @@ Item {
                 if (!v || !v.ok || v.state === "running" || !jobs[id]) return
                 var t = jobs[id], j = Object.assign({}, jobs); delete j[id]; jobs = j
                 if (v.state === "done") { if (t.then) t.then(v.result || {}) }
+                else if (t.fail) t.fail(v.error || "failed")
                 else toast(t.what + ": " + (v.error || "failed"))
                 refresh()
             })
@@ -229,16 +233,31 @@ Item {
                             Field { id: topMethod; text: "bolt11"; Layout.preferredWidth: 100 }
                             Field { id: topAmt; placeholderText: "Amount"; Layout.preferredWidth: 110 }
                             Btn {
-                                text: "Get invoice"; enabled: topMint.currentIndex >= 0 && Number(topAmt.text) > 0
+                                text: root.topStep === "invoice" ? "Getting invoice…" : "Get invoice"
+                                enabled: root.topStep === "" && topMint.currentIndex >= 0 && Number(topAmt.text) > 0
                                 onClicked: {
                                     var m = root.st.mints[topMint.currentIndex].url
+                                    root.invoice = ""; root.invoiceOp = ""
+                                    root.topStep = "invoice"; root.topNote = ""; root.topNoteBad = false
                                     root.call("prepare_mint", [m, topMethod.text.trim(), topUnit.text.trim(), Math.floor(Number(topAmt.text))], function (v) {
                                         root.track(v, "Top up", function (r) {
                                             root.invoiceOp = r.operation
-                                            root.call("start_mint", [r.operation, ""], function (s) { root.track(s, "Top up", root.mintResult) })
-                                        })
+                                            root.call("start_mint", [r.operation, ""], function (s) { root.track(s, "Top up", root.mintResult, root.topFailed) })
+                                        }, root.topFailed)
                                     })
                                 }
+                            }
+                        }
+                        RowLayout {
+                            visible: root.topStep !== "" || root.topNote !== ""
+                            Layout.fillWidth: true; spacing: 8
+                            BusyIndicator { visible: root.topStep !== ""; running: visible; Layout.preferredWidth: 22; Layout.preferredHeight: 22 }
+                            Text {
+                                textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                color: root.topStep !== "" ? root.cSec : (root.topNoteBad ? root.cBad : (root.topNote.indexOf("Done") === 0 ? root.cGood : root.cWarn))
+                                text: root.topStep === "invoice" ? "Asking the mint for a Lightning invoice… Through Tor this can take up to a minute."
+                                    : root.topStep === "check" ? "Asking the mint whether the invoice is paid…"
+                                    : root.topNote
                             }
                         }
                         ColumnLayout {
@@ -247,7 +266,13 @@ Item {
                             LogosTextArea { id: invBox; text: root.invoice; readOnly: true; Layout.fillWidth: true; Layout.preferredHeight: 70; wrapMode: TextArea.WrapAnywhere }
                             RowLayout {
                                 Btn { text: "Copy"; onClicked: { invBox.selectAll(); invBox.copy(); root.toast("Copied") } }
-                                Btn { text: "Check"; primary: true; onClicked: root.call("start_mint", [root.invoiceOp, ""], function (s) { root.track(s, "Top up", root.mintResult) }) }
+                                Btn {
+                                    text: root.topStep === "check" ? "Checking…" : "Check"; primary: true; enabled: root.topStep === ""
+                                    onClicked: {
+                                        root.topStep = "check"; root.topNote = ""; root.topNoteBad = false
+                                        root.call("start_mint", [root.invoiceOp, ""], function (s) { root.track(s, "Top up", root.mintResult, root.topFailed) })
+                                    }
+                                }
                             }
                         }
                     }
@@ -388,8 +413,21 @@ Item {
     }
 
     function mintResult(r) {
-        if (r.state === "unpaid") { invoice = r.request || ""; toast("Waiting for payment") }
-        else { invoice = ""; invoiceOp = ""; toast("Minted " + fmt(r.amount)) }
+        var checked = topStep === "check"
+        topStep = ""; topNoteBad = false
+        if (r.state === "unpaid") {
+            invoice = r.request || ""
+            topNote = checked ? "Not paid yet (checked " + Qt.formatTime(new Date(), "HH:mm:ss") + "). Pay the invoice, then press Check again." : ""
+        } else {
+            invoice = ""; invoiceOp = ""
+            topNote = "Done: " + fmt(r.amount) + " added to your balance."
+            toast("Minted " + fmt(r.amount))
+        }
+    }
+    function topFailed(e) {
+        var checking = topStep === "check"
+        topStep = ""; topNoteBad = true
+        topNote = (checking ? "Couldn't check the payment: " : "The mint didn't give an invoice: ") + e
     }
 
     component Btn: LogosButton {
