@@ -1,7 +1,7 @@
 {
   "name": "cashu_wallet_ui",
   "display_name": "Cashu Wallet",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "type": "ui_qml",
   "interface": "universal",
   "category": "wallet",
