@@ -123,15 +123,22 @@ pub fn quote_issued(q: &Value, amount: u64) -> bool {
     q["state"].as_str() == Some("ISSUED") || q["amount_issued"].as_u64().is_some_and(|p| p >= amount) || q["issued"].as_bool() == Some(true)
 }
 
-/// The mint says explicitly that nobody paid the quote: bolt11's `UNPAID`, the older
-/// `paid: false`, or a custom method (no state) with nothing paid. Anything else (no answer,
-/// a state we don't know, something paid) is not taken as unpaid (round 5, #4).
+/// The mint says explicitly that nobody paid the quote: bolt11's `UNPAID`, or the older
+/// `paid: false`. Anything else (no answer, a state we don't know, something paid, a custom
+/// method's `amount_paid: 0`, which only says "nothing yet") is not taken as unpaid (round 5,
+/// #4; round 6, #1).
 pub fn quote_unpaid(q: &Value) -> bool {
     if q["issued"].as_bool() == Some(true) || q["paid"].as_bool() == Some(true) || q["amount_issued"].as_u64().is_some_and(|x| x > 0) {
         return false;
     }
     match q["state"].as_str() {
         Some(st) => st == "UNPAID",
-        None => q["paid"].as_bool() == Some(false) || q["amount_paid"].as_u64() == Some(0),
+        None => q["paid"].as_bool() == Some(false),
     }
+}
+
+/// Nothing paid into the quote so far (a custom method's `amount_paid: 0` too). Only for a
+/// mint the user forces out: it may still be paid later.
+pub fn quote_nothing_paid(q: &Value) -> bool {
+    quote_unpaid(q) || (q["state"].is_null() && q["paid"].is_null() && q["amount_paid"].as_u64() == Some(0) && q["amount_issued"].as_u64().unwrap_or(0) == 0)
 }

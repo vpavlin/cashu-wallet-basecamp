@@ -27,6 +27,8 @@ use crate::wallet::{normalize, now_ms, random_id, Route, Wallet, USER};
 
 /// The wallet's own view.
 pub const UI: &str = "cashu_wallet_ui";
+/// Payment methods an app may mint by.
+pub const APP_MINT_METHODS: [&str; 2] = ["bolt11", "allowance"];
 /// The wallet app's backend module (Basecamp runs a view's backend as `<app>_backend` and lets
 /// only that view call it), which forwards the view's calls here.
 pub const UI_BACKEND: &str = "cashu_wallet_ui_backend";
@@ -41,6 +43,10 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     /// Forgets a mint; refused while it holds coins unless `force`, and while an operation or a
     /// possibly paid invoice there isn't finished. The user only. A job.
     fn remove_mint(&self, url: String, force: bool) -> String;
+    /// Moves a mint's counters past what this wallet's phrase signed there (or far ahead when
+    /// the mint can't say), so a mint whose phrase lookup keeps failing takes new operations
+    /// again. The user only. A job: `{ mint, counters, jumped }`.
+    fn skip_ahead(&self, url: String) -> String;
     /// Takes in a Cashu token (swapped for fresh coins). Any module; an app only at a mint the
     /// wallet already uses. A job: `{ amount }`.
     fn receive(&self, token: String) -> String;
@@ -316,6 +322,13 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         })
     }
 
+    fn skip_ahead(&self, url: String) -> String {
+        self.user(|w| {
+            let w = w.clone();
+            Ok(self.job_start(USER, move || w.skip_ahead(&url))?)
+        })
+    }
+
     fn receive(&self, token: String) -> String {
         // All of it in the job: reading the token's keysets may reach the mint, and a call to
         // tor_module from this (the dispatching) thread would wait on itself.
@@ -398,6 +411,11 @@ impl CashuWalletModule for CashuWalletModuleImpl {
         self.anyone(|w, who| {
             let a = amount(amount_)?;
             if who != USER {
+                // Apps mint by Lightning, or by an allowance (the private-AI connector): other
+                // methods (on-chain, BOLT12) aren't something an app needs (round 6, #1).
+                if !APP_MINT_METHODS.contains(&method.as_str()) {
+                    return Err(format!("an app mints only by {}", APP_MINT_METHODS.join(" or ")));
+                }
                 let m = normalize(&mint)?;
                 let has = w.read(|s| s.grants.iter().any(|g| g.app == who && g.mint == m && g.state == GrantState::Active));
                 if !has {
