@@ -50,6 +50,8 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     fn request_grant(&self, mint: String, unit: String, limit: i64, period: String, reason: String) -> String;
     /// The user decides: `approve`, `deny` or `revoke`.
     fn decide_grant(&self, grant: String, decision: String) -> String;
+    /// The user approves a grant at the mint they picked among the app's choices.
+    fn approve_grant(&self, grant: String, mint: String) -> String;
     /// Coins worth at least `amount` (overpaying as little as it can) as a token, without
     /// contacting the mint, under the caller's grant. `{ ok, token, amount, left }`.
     fn spend(&self, grant: String, amount: i64) -> String;
@@ -186,6 +188,28 @@ impl CashuWalletModuleImpl {
     /// Starts `f` on its own thread as `owner`'s job.
     /// At most 8 running jobs per caller and 32 in all (PA-7): every job is a thread and a mint
     /// connection.
+    /// The user's decision on a grant (with the mint they picked, when approving one of the app's
+    /// choices).
+    fn decide(&self, grant: String, state: GrantState, pick: Option<String>) -> String {
+        self.user(|w| {
+            let g = w.decide_grant_at(&grant, state, pick.as_deref())?;
+            let mut out = json!({ "grant": g });
+            // Approving a grant at a mint the wallet doesn't use yet adds it: through Tor where it
+            // can, else directly (a mint on this computer or the local network).
+            if g.state == GrantState::Active && w.read(|s| !s.mints.contains_key(&g.mint)) {
+                let w = w.clone();
+                let mint = g.mint.clone();
+                let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
+                // Busy: the decision stands; the mint is added by the app's next mint request.
+                match self.job_start(USER, move || w.add_mint(&mint, route)) {
+                    Ok(j) => out["job"] = j["job"].clone(),
+                    Err(e) => out["mintLater"] = e.into(),
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn job_start(&self, owner: &str, f: impl FnOnce() -> Result<Value, String> + Send + 'static) -> Result<Value, String> {
         let id = random_id();
         let jobs = self.jobs.clone();
@@ -284,7 +308,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             if g.state == GrantState::Pending {
                 emit_changed("grants");
             }
-            Ok(json!({ "grant": { "id": g.id, "state": g.state, "limit": g.limit, "period": g.period, "mint": g.mint, "unit": g.unit } }))
+            Ok(json!({ "grant": { "id": g.id, "state": g.state, "limit": g.limit, "period": g.period, "mint": g.mint, "unit": g.unit, "choices": g.choices } }))
         })
     }
 
@@ -295,23 +319,11 @@ impl CashuWalletModule for CashuWalletModuleImpl {
             "revoke" => GrantState::Revoked,
             _ => return err("decision: approve, deny or revoke"),
         };
-        self.user(|w| {
-            let g = w.decide_grant(&grant, state)?;
-            let mut out = json!({ "grant": g });
-            // Approving a grant at a mint the wallet doesn't use yet adds it: through Tor where it
-            // can, else directly (a mint on this computer or the local network).
-            if g.state == GrantState::Active && w.read(|s| !s.mints.contains_key(&g.mint)) {
-                let w = w.clone();
-                let mint = g.mint.clone();
-                let route = if crate::wallet::check_route(&mint, Route::Tor).is_ok() { Route::Tor } else { Route::Direct };
-                // Busy: the decision stands; the mint is added by the app's next mint request.
-                match self.job_start(USER, move || w.add_mint(&mint, route)) {
-                    Ok(j) => out["job"] = j["job"].clone(),
-                    Err(e) => out["mintLater"] = e.into(),
-                }
-            }
-            Ok(out)
-        })
+        self.decide(grant, state, None)
+    }
+
+    fn approve_grant(&self, grant: String, mint: String) -> String {
+        self.decide(grant, GrantState::Active, Some(mint))
     }
 
     fn spend(&self, grant: String, amount_: i64) -> String {

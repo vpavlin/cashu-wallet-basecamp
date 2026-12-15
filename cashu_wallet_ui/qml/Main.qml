@@ -95,6 +95,26 @@ Item {
         var s = Math.max(0, (Date.now() - Number(ms || 0)) / 1000)
         return s < 60 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"
     }
+    // A grant can offer several mints: the user picks one (kept here, the list redraws every refresh).
+    property var picks: ({})
+    function grantChoices(g) { return (g.choices && g.choices.length) ? g.choices : [g.mint] }
+    function balanceAt(url, unit) {
+        var ms = st.mints || []
+        for (var i = 0; i < ms.length; i++) if (ms[i].url === url) return Number((ms[i].balances || {})[unit] || 0)
+        return -1   // not added yet
+    }
+    function pickOf(g) {
+        var cs = grantChoices(g)
+        if (picks[g.id] && cs.indexOf(picks[g.id]) >= 0) return picks[g.id]
+        var best = cs[0], most = -1
+        cs.forEach(function (c) { var b = balanceAt(c, g.unit); if (b > most) { most = b; best = c } })
+        return best
+    }
+    function setPick(id, url) { var p = Object.assign({}, picks); p[id] = url; picks = p }
+    function choiceLabel(url, unit) {
+        var b = balanceAt(url, unit)
+        return shortUrl(url) + (b > 0 ? "  ·  " + fmt(b) + " " + unit : b === 0 ? "  ·  no coins" : "  ·  not added yet")
+    }
     function pendingGrants() { return (st.grants || []).filter(function (g) { return g.state === "pending" }) }
     function otherGrants() { return (st.grants || []).filter(function (g) { return g.state !== "pending" }) }
     // every (mint, unit) with its balance, for pickers and the totals
@@ -296,10 +316,27 @@ Item {
                         ColumnLayout {
                             width: parent.width; spacing: 6
                             H { text: modelData.app + " asks to spend up to " + root.fmt(modelData.limit) + " " + modelData.unit + " " + root.periodText(modelData.period) }
-                            Text { textFormat: Text.PlainText; text: "From " + root.shortUrl(modelData.mint); color: root.cSec }
+                            Text { textFormat: Text.PlainText; visible: root.grantChoices(modelData).length < 2; text: "From " + root.shortUrl(modelData.mint); color: root.cSec }
+                            ColumnLayout {
+                                visible: root.grantChoices(modelData).length > 1; Layout.fillWidth: true; spacing: 4
+                                Text { textFormat: Text.PlainText; text: "It can be paid from any of these mints. Pick one where you have coins: it will only ever spend from that one."; color: root.cSec; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                                ComboBox {
+                                    readonly property var cs: root.grantChoices(modelData)
+                                    model: cs.map(function (c) { return root.choiceLabel(c, modelData.unit) })
+                                    currentIndex: Math.max(0, cs.indexOf(root.pickOf(modelData)))
+                                    onActivated: function (i) { root.setPick(modelData.id, cs[i]) }
+                                    Layout.preferredWidth: 420
+                                }
+                            }
                             Text { visible: !!modelData.reason; text: "The app says: “" + modelData.reason + "”"; color: root.cText; wrapMode: Text.Wrap; Layout.fillWidth: true; textFormat: Text.PlainText }
                             RowLayout {
-                                Btn { text: "Allow"; primary: true; onClicked: root.call("decide_grant", [modelData.id, "approve"], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() }) }
+                                Btn {
+                                    text: "Allow"; primary: true
+                                    onClicked: {
+                                        var multi = root.grantChoices(modelData).length > 1
+                                        root.call(multi ? "approve_grant" : "decide_grant", multi ? [modelData.id, root.pickOf(modelData)] : [modelData.id, "approve"], function (v) { if (!v || !v.ok) root.toast(v && v.error || "failed"); root.refresh() })
+                                    }
+                                }
                                 Btn { text: "Deny"; onClicked: root.call("decide_grant", [modelData.id, "deny"], function () { root.refresh() }) }
                             }
                         }

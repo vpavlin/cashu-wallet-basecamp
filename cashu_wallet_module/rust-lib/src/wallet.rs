@@ -226,6 +226,9 @@ pub fn normalize(url: &str) -> Result<String, String> {
     Ok(u.to_string().trim_end_matches('/').to_string())
 }
 
+/// How many mints an app may offer the user to pick from.
+pub const MAX_CHOICES: usize = 16;
+
 /// A route that fits the URL: Tor reaches https anywhere and plain http only at an onion.
 pub fn check_route(url: &str, route: Route) -> Result<(), String> {
     match route {
@@ -985,8 +988,29 @@ impl Wallet {
 
     /// An app asks to spend up to `limit` per `period` from `mint` in `unit`. The user decides.
     /// Asking again while a request is pending or active answers that one.
+    /// `mint` is one mint URL, or a JSON array of the mints the app can use (the user picks one
+    /// when approving).
     pub fn request_grant(&self, app: &str, mint: &str, unit: &str, limit: u64, period: &str, reason: &str) -> Result<Grant, String> {
-        let mint = normalize(mint)?;
+        let mut choices: Vec<String> = vec![];
+        if mint.trim_start().starts_with('[') {
+            let list: Vec<String> = serde_json::from_str(mint).map_err(|_| "mints: a URL, or a JSON list of URLs")?;
+            for m in list.iter().take(MAX_CHOICES + 1) {
+                let m = normalize(m)?;
+                if !choices.contains(&m) {
+                    choices.push(m);
+                }
+            }
+            if choices.is_empty() || choices.len() > MAX_CHOICES {
+                return Err(format!("name 1 to {MAX_CHOICES} mints"));
+            }
+        } else {
+            choices.push(normalize(mint)?);
+        }
+        let mint = choices[0].clone();
+        if choices.len() == 1 {
+            choices.clear();
+        }
+        let fits = |g: &Grant| if choices.is_empty() { g.mint == mint } else { choices.contains(&g.mint) };
         let period = Period::parse(period).ok_or("period: day, week, month or total")?;
         if limit == 0 || limit > MAX_LIMIT {
             return Err("limit out of range".into());
@@ -996,11 +1020,12 @@ impl Wallet {
             return Err("bad unit".into());
         }
         self.change(|s| {
-            if let Some(g) = s.grants.iter().find(|g| g.app == app && g.mint == mint && g.unit == unit && matches!(g.state, GrantState::Pending | GrantState::Active) && g.limit == limit && g.period == period) {
+            // Already allowed at one of these mints (or waiting with the same choices): that one.
+            if let Some(g) = s.grants.iter().find(|g| g.app == app && g.unit == unit && g.limit == limit && g.period == period && ((g.state == GrantState::Active && fits(g)) || (g.state == GrantState::Pending && g.mint == mint && g.choices == choices))) {
                 return Ok(g.clone());
             }
-            // A new request replaces the app's pending one for that mint and unit.
-            s.grants.retain(|g| !(g.app == app && g.mint == mint && g.unit == unit && g.state == GrantState::Pending));
+            // A new request replaces the app's pending ones for these mints and unit.
+            s.grants.retain(|g| !(g.app == app && g.unit == unit && g.state == GrantState::Pending && (fits(g) || g.choices.iter().any(|c| c == &mint || choices.contains(c)))));
             if s.grants.iter().filter(|g| g.app == app && g.state == GrantState::Pending).count() >= 5 {
                 return Err("too many requests waiting".into());
             }
@@ -1008,6 +1033,7 @@ impl Wallet {
                 id: random_id(),
                 app: app.into(),
                 mint: mint.clone(),
+                choices: choices.clone(),
                 unit: unit.into(),
                 limit,
                 period,
@@ -1027,8 +1053,23 @@ impl Wallet {
     /// The user's answer. Approving an app's new grant ends its older active one for that mint
     /// and unit.
     pub fn decide_grant(&self, id: &str, state: GrantState) -> Result<Grant, String> {
+        self.decide_grant_at(id, state, None)
+    }
+
+    /// The user's answer, with the mint they picked among the app's choices (approving only).
+    pub fn decide_grant_at(&self, id: &str, state: GrantState, pick: Option<&str>) -> Result<Grant, String> {
+        let pick = pick.map(normalize).transpose()?;
         self.change(|s| {
-            let g = s.grants.iter().find(|g| g.id == id).cloned().ok_or("no such grant")?;
+            let mut g = s.grants.iter().find(|g| g.id == id).cloned().ok_or("no such grant")?;
+            if let Some(m) = &pick {
+                if state != GrantState::Active || g.state != GrantState::Pending {
+                    return Err("a mint is picked only when approving".into());
+                }
+                if m != &g.mint && !g.choices.contains(m) {
+                    return Err("the app can't use that mint".into());
+                }
+                g.mint = m.clone();
+            }
             match (g.state, state) {
                 (GrantState::Pending, GrantState::Active | GrantState::Denied) => {}
                 (GrantState::Active, GrantState::Revoked) => {}
@@ -1036,12 +1077,15 @@ impl Wallet {
                 _ => return Err(format!("can't go from {:?} to {:?}", g.state, state).to_lowercase()),
             }
             if state == GrantState::Active {
-                for o in s.grants.iter_mut().filter(|o| o.app == g.app && o.mint == g.mint && o.unit == g.unit && o.state == GrantState::Active) {
+                // The app's older allowance for this unit, at this mint or one of its choices, ends.
+                for o in s.grants.iter_mut().filter(|o| o.id != g.id && o.app == g.app && o.unit == g.unit && o.state == GrantState::Active && (o.mint == g.mint || g.choices.contains(&o.mint))) {
                     o.state = GrantState::Revoked;
                     o.decided_at = Some(now_ms());
                 }
             }
+            let mint = g.mint.clone();
             let g = s.grants.iter_mut().find(|g| g.id == id).unwrap();
+            g.mint = mint;
             g.state = state;
             g.decided_at = Some(now_ms());
             Ok(g.clone())
@@ -1144,6 +1188,35 @@ mod tests {
             assert_eq!(binary(t).iter().sum::<u64>(), t);
         }
         assert!(split(1000).iter().all(|&d| d <= 512));
+    }
+
+    struct NoNet;
+    impl Http for NoNet {
+        fn send(&self, _m: &str, _u: &str, _b: Option<&[u8]>, _i: &str) -> Result<(u16, Vec<u8>), String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn the_user_picks_the_mint_among_the_apps_choices() {
+        let d = tempfile::tempdir().unwrap();
+        let w = Wallet::open(d.path().join("w.json"), Arc::new(NoNet), Arc::new(NoNet), Arc::new(|_: &str| {})).unwrap();
+        let list = r#"["https://mint.minibits.cash/Bitcoin","https://cashu.cz","https://cashu.cz/"]"#;
+        let g = w.request_grant("app", list, "sat", 1000, "week", "pays").unwrap();
+        assert_eq!(g.choices.len(), 2, "{:?}", g.choices);
+        assert_eq!(g.state, GrantState::Pending);
+        // Asking again is the same request.
+        assert_eq!(w.request_grant("app", list, "sat", 1000, "week", "pays").unwrap().id, g.id);
+        assert!(w.decide_grant_at(&g.id, GrantState::Active, Some("https://evil.example")).is_err());
+        let a = w.decide_grant_at(&g.id, GrantState::Active, Some("https://cashu.cz")).unwrap();
+        assert_eq!(a.mint, normalize("https://cashu.cz").unwrap());
+        assert_eq!(a.state, GrantState::Active);
+        // After a restart the app asks with the same list: it gets the active grant back.
+        assert_eq!(w.request_grant("app", list, "sat", 1000, "week", "pays").unwrap().id, g.id);
+        // A single mint still works the old way.
+        let one = w.request_grant("other", "https://cashu.cz", "sat", 10, "day", "x").unwrap();
+        assert!(one.choices.is_empty());
+        assert!(w.request_grant("app", "[]", "sat", 1, "day", "x").is_err());
     }
 
     #[test]

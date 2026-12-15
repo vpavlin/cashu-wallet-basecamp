@@ -54,7 +54,11 @@ pub struct Grant {
     pub id: String,
     /// The module that asked, as the host named it. Only it may spend.
     pub app: String,
+    /// The mint it spends from. While pending, the app's first choice.
     pub mint: String,
+    /// The mints the app can use, when it named more than one: the user picks one on approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     pub unit: String,
     pub limit: u64,
     pub period: Period,
@@ -117,6 +121,7 @@ mod tests {
 
     fn g() -> Grant {
         Grant {
+            choices: vec![],
             id: "g".into(),
             app: "a".into(),
             mint: "m".into(),
