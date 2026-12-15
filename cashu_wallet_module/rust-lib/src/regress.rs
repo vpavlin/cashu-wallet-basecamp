@@ -572,7 +572,7 @@ fn outputs_of_a_replaced_seed_are_legacy() {
     let outs = w.outputs(m.id, &[1, 2], false).unwrap();
     w.restore_from_phrase(&words(&a), &[URL.into()], true).unwrap();
     let op = Op { id: "y".into(), mint: URL.into(), unit: "sat".into(), amount: 3, outputs: outs, kind: OpKind::Swap { inputs: vec![], purpose: "receive".into(), settles: None }, app: USER.into(), grant: None, created_at: 0, error: None };
-    w.add_op(op, &[]).unwrap();
+    w.add_op_with(op, &[], |_| Ok(vec![])).unwrap();
     assert!(w.read(|s| s.ops[0].outputs.iter().all(|o| !o.det)));
 }
 
@@ -809,4 +809,528 @@ fn a_refused_operation_reserves_no_counters() {
     let id = m.id;
     assert!(w.add_op_with(op, &[gone], |s| Wallet::make_outputs(s, id, &[8], false, USER)).is_err());
     assert_eq!(counter(&w, &m), c);
+}
+
+// ---- round 4 (review of 0.2.3) ----
+mod round4 {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    const EVIL: &str = "https://evil.test";
+
+    /// The mock behind a wrapper that can rotate its keyset (a second mock's keys become the
+    /// active keyset, the first's inactive: outputs on it are refused with 12002, coins of it are
+    /// still taken), refuse every output as inactive, lose a swap's answer while the request is
+    /// still on its way, answer 500 or a given refusal to swaps, run a hook after a quote, serve
+    /// the same keysets under another URL, and answer quotes without a state.
+    struct Rot {
+        m: Arc<Mock>,
+        n: Arc<Mock>,
+        rotated: AtomicBool,
+        inactive_always: AtomicBool,
+        stash_swap: AtomicBool,
+        stashed: Mutex<Option<Vec<u8>>>,
+        fail500_swap: AtomicBool,
+        refuse_swap: Mutex<Option<(String, u64)>>,
+        hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        stateless_quotes: AtomicBool,
+    }
+    impl Rot {
+        fn new(m: &Arc<Mock>) -> Arc<Rot> {
+            Arc::new(Rot {
+                m: m.clone(),
+                n: Mock::new(),
+                rotated: false.into(),
+                inactive_always: false.into(),
+                stash_swap: false.into(),
+                stashed: Mutex::new(None),
+                fail500_swap: false.into(),
+                refuse_swap: Mutex::new(None),
+                hook: Mutex::new(None),
+                stateless_quotes: false.into(),
+            })
+        }
+        fn key_of(&self, id: &Id) -> Option<&Mock> {
+            if *id == self.m.id {
+                Some(&self.m)
+            } else if *id == self.n.id {
+                Some(&self.n)
+            } else {
+                None
+            }
+        }
+        fn rotated_call(&self, method: &str, path: &str, b: &Value) -> Option<Result<(u16, Vec<u8>), String>> {
+            let (m, n) = (&self.m, &self.n);
+            Some(match (method, path) {
+                ("GET", "/v1/keysets") => okj(json!({ "keysets": [
+                    { "id": m.id, "unit": "sat", "active": false, "input_fee_ppk": 0 },
+                    { "id": n.id, "unit": "sat", "active": true, "input_fee_ppk": 0 } ] })),
+                ("GET", p) if p == format!("/v1/keys/{}", n.id) => okj(json!({ "keysets": [{ "id": n.id, "unit": "sat", "keys": n.keys }] })),
+                ("POST", "/v1/swap") => {
+                    let ins: Vec<Proof> = serde_json::from_value(b["inputs"].clone()).unwrap();
+                    let outs: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
+                    if outs.iter().any(|o| o.keyset_id == m.id) {
+                        return Some(bad("Inactive Keyset", 12002));
+                    }
+                    let mut ms = m.s.lock().unwrap();
+                    let mut ns = n.s.lock().unwrap();
+                    for p in &ins {
+                        let Some(k) = self.key_of(&p.keyset_id).and_then(|x| x.ks.get(&u64::from(p.amount))) else { return Some(bad("Token not verified", 10003)) };
+                        if verify_message(k, p.c, &p.secret.to_bytes()).is_err() {
+                            return Some(bad("Token not verified", 10003));
+                        }
+                        if ms.spent.contains(&p.y().unwrap().to_hex()) {
+                            return Some(bad("Token already spent", 11001));
+                        }
+                    }
+                    if outs.iter().any(|o| ms.signed.contains_key(&o.blinded_secret.to_hex()) || ns.signed.contains_key(&o.blinded_secret.to_hex())) {
+                        return Some(bad("Duplicate outputs", 11008));
+                    }
+                    if sum(&ins) != outs.iter().map(|o| u64::from(o.amount)).sum::<u64>() {
+                        return Some(bad("Transaction unbalanced", 11002));
+                    }
+                    for p in &ins {
+                        ms.spent.insert(p.y().unwrap().to_hex());
+                    }
+                    let sigs = n.sign(&mut ns, &outs).unwrap();
+                    okj(json!({ "signatures": sigs }))
+                }
+                ("POST", "/v1/mint/bolt11") => {
+                    let q = b["quote"].as_str().unwrap().to_string();
+                    let outs: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
+                    if outs.iter().any(|o| o.keyset_id == m.id) {
+                        return Some(bad("Inactive Keyset", 12002));
+                    }
+                    let mut ms = m.s.lock().unwrap();
+                    let mut ns = n.s.lock().unwrap();
+                    if ms.quotes[&q].1 != "PAID" {
+                        return Some(bad("Quote not paid", 20001));
+                    }
+                    if outs.iter().any(|o| ms.signed.contains_key(&o.blinded_secret.to_hex()) || ns.signed.contains_key(&o.blinded_secret.to_hex())) {
+                        return Some(bad("Invoice already paid or pending", 20006));
+                    }
+                    let sigs = n.sign(&mut ns, &outs).unwrap();
+                    ms.quotes.get_mut(&q).unwrap().1 = "ISSUED".into();
+                    okj(json!({ "signatures": sigs }))
+                }
+                ("POST", "/v1/restore") => {
+                    let outs: Vec<BlindedMessage> = serde_json::from_value(b["outputs"].clone()).unwrap();
+                    let ms = m.s.lock().unwrap();
+                    let ns = n.s.lock().unwrap();
+                    let (mut o2, mut sg) = (vec![], vec![]);
+                    for o in outs {
+                        if let Some(sig) = ms.signed.get(&o.blinded_secret.to_hex()).or(ns.signed.get(&o.blinded_secret.to_hex())) {
+                            o2.push(o.clone());
+                            sg.push(sig.clone());
+                        }
+                    }
+                    okj(json!({ "outputs": o2, "signatures": sg }))
+                }
+                _ => return None,
+            })
+        }
+    }
+    impl Http for Rot {
+        fn send(&self, method: &str, url: &str, body: Option<&[u8]>, i: &str) -> Result<(u16, Vec<u8>), String> {
+            if let Some(p) = url.strip_prefix(EVIL) {
+                return self.send(method, &format!("{URL}{p}"), body, i);
+            }
+            let path = url.strip_prefix(URL).unwrap().to_string();
+            let b: Value = body.map(|b| serde_json::from_slice(b).unwrap()).unwrap_or(Value::Null);
+            if method == "POST" && path == "/v1/swap" {
+                if self.stash_swap.swap(false, Ordering::SeqCst) {
+                    *self.stashed.lock().unwrap() = body.map(|b| b.to_vec());
+                    return Err("Tor: no answer in time".into());
+                }
+                if self.fail500_swap.load(Ordering::SeqCst) {
+                    return Ok((500, b"internal error".to_vec()));
+                }
+                if let Some((d, code)) = self.refuse_swap.lock().unwrap().clone() {
+                    return bad(&d, code);
+                }
+            }
+            if self.inactive_always.load(Ordering::SeqCst) && method == "POST" && (path == "/v1/swap" || path == "/v1/mint/bolt11") {
+                return bad("Inactive Keyset", 12002);
+            }
+            if self.stateless_quotes.load(Ordering::SeqCst) && method == "GET" && path.starts_with("/v1/mint/quote/bolt11/") {
+                let q = path.rsplit('/').next().unwrap();
+                return okj(json!({ "quote": q, "amount_paid": 0, "amount_issued": 0 }));
+            }
+            if self.rotated.load(Ordering::SeqCst) {
+                if let Some(r) = self.rotated_call(method, &path, &b) {
+                    return r;
+                }
+            }
+            let r = self.m.send(method, url, body, i);
+            if method == "POST" && path == "/v1/mint/quote/bolt11" {
+                if let Some(h) = self.hook.lock().unwrap().take() {
+                    h();
+                }
+            }
+            r
+        }
+    }
+
+    fn on(d: &tempfile::TempDir, name: &str, h: &Arc<Rot>) -> Wallet {
+        let w = Wallet::open(d.path().join(name), h.clone(), h.clone(), Arc::new(|_: &str| {})).unwrap();
+        w.add_mint(URL, Route::Tor).unwrap();
+        w
+    }
+    /// A token worth `amount` from another wallet of the plain mock.
+    fn token(d: &tempfile::TempDir, m: &Arc<Mock>, name: &str, amount: u64) -> String {
+        let a = wallet(d, name, m);
+        mint(&a, m, amount);
+        a.send(URL, "sat", amount).unwrap()["token"].as_str().unwrap().to_string()
+    }
+    /// A wallet on `h` whose only coin is one `amount` coin (an app's receive is binary), so a
+    /// send of less needs a swap.
+    fn one_coin(d: &tempfile::TempDir, m: &Arc<Mock>, h: &Arc<Rot>, name: &str, amount: u64) -> Wallet {
+        let t = token(d, m, &format!("src-{name}"), amount);
+        let b = on(d, name, h);
+        let op = b.receive(&t, "some_app", false, "receive", None, None).unwrap();
+        b.run(&op).unwrap();
+        assert_eq!(b.read(|s| s.mints[URL].proofs.len()), 1);
+        b
+    }
+    fn unspent(m: &Arc<Mock>, t: &str) -> bool {
+        let ps = Token::from_str(t).unwrap().proofs(&[serde_json::from_value(json!({ "id": m.id, "unit": "sat", "active": true, "input_fee_ppk": 0 })).unwrap()]).unwrap();
+        ps.iter().all(|p| !m.s.lock().unwrap().spent.contains(&p.y().unwrap().to_hex()))
+    }
+
+    /// #1 (probe F1): a token written down before the mint rotated its keyset is received on the
+    /// new keyset, by the user and by an app; never dropped.
+    #[test]
+    fn a_rotation_doesnt_drop_a_token() {
+        for who in [USER, "some_app"] {
+            let d = tempfile::tempdir().unwrap();
+            let m = Mock::new();
+            let h = Rot::new(&m);
+            let t = token(&d, &m, "a.json", 64);
+            let b = on(&d, "b.json", &h);
+            let op = b.receive(&t, who, false, "receive", None, None).unwrap();
+            h.rotated.store(true, Ordering::SeqCst);
+            let r = b.run(&op).unwrap();
+            assert_eq!(r["state"], "done", "{who}: {r}");
+            assert_eq!(bal(&b), 64, "{who}");
+            assert!(b.read(|s| s.mints[URL].proofs.iter().all(|p| p.keyset_id == h.n.id)));
+            // The refused outputs' counters on the old keyset came back (the mint said unsigned).
+            assert_eq!(b.read(|s| Wallet::unsettled(s, &m.id.to_string())), 0);
+        }
+    }
+
+    /// #1: a refusal about the outputs that fresh keysets don't cure keeps the token, whose
+    /// coins stay unspent, and it goes through once the mint takes the outputs.
+    #[test]
+    fn a_stubborn_output_refusal_keeps_the_token() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let t = token(&d, &m, "a.json", 64);
+        let b = on(&d, "b.json", &h);
+        let op = b.receive(&t, "some_app", false, "receive", None, None).unwrap();
+        h.inactive_always.store(true, Ordering::SeqCst);
+        assert!(b.run(&op).is_err());
+        assert!(b.read(|s| s.ops.iter().any(|o| o.id == op)), "the token was dropped");
+        assert!(unspent(&m, &t));
+        h.inactive_always.store(false, Ordering::SeqCst);
+        assert_eq!(b.run(&op).unwrap()["state"], "done");
+        assert_eq!(bal(&b), 64);
+    }
+
+    /// #1 (probe F1b): a paid top-up whose outputs were made on the keyset the mint then rotated
+    /// out is minted on the new one.
+    #[test]
+    fn a_paid_top_up_mints_past_a_rotation() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let b = on(&d, "b.json", &h);
+        m.s.lock().unwrap().auto_pay = true;
+        let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 100, USER).unwrap();
+        b.mint_invoice(&op).unwrap();
+        // Outputs made before the rotation (as a run cut short after making them would leave).
+        b.change(|s| {
+            let outs = Wallet::make_outputs(s, m.id, &split(100), false, USER)?;
+            s.ops.iter_mut().find(|o| o.id == op).unwrap().outputs = outs;
+            Ok(())
+        })
+        .unwrap();
+        h.rotated.store(true, Ordering::SeqCst);
+        let r = b.run(&op).unwrap();
+        assert_eq!(r["state"], "done", "{r}");
+        assert_eq!(bal(&b), 100);
+        assert_eq!(m.s.lock().unwrap().quotes.values().filter(|(_, st)| st == "PAID").count(), 0);
+    }
+
+    /// #1: sends and top-ups right after a rotation (the wallet's keysets still say the old one
+    /// is active) go through on the new keyset.
+    #[test]
+    fn coins_are_made_on_the_new_keyset_after_a_rotation() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let b = on(&d, "b.json", &h);
+        m.s.lock().unwrap().auto_pay = true;
+        let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 64, USER).unwrap();
+        b.run(&op).unwrap();
+        h.rotated.store(true, Ordering::SeqCst);
+        let v = b.send(URL, "sat", 10).unwrap();
+        assert!(v["token"].is_string(), "{v}");
+        assert_eq!(bal(&b), 54);
+        let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 32, USER).unwrap();
+        assert_eq!(b.run(&op).unwrap()["state"], "done");
+        assert_eq!(bal(&b), 86);
+    }
+
+    /// #2 (probe F2): a send whose swap answer is lost while the request is still on its way is
+    /// kept, not dropped with its coins back; once the request lands, running it again finishes
+    /// it with the token.
+    #[test]
+    fn a_send_whose_answer_is_lost_is_kept_and_finished() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let b = one_coin(&d, &m, &h, "b.json", 64);
+        h.stash_swap.store(true, Ordering::SeqCst);
+        assert!(b.send(URL, "sat", 10).is_err());
+        let op = b.read(|s| s.ops.first().map(|o| o.id.clone())).expect("the send was dropped");
+        assert_eq!(bal(&b), 0, "the coins came back while the request may land");
+        // The request lands at the mint.
+        let body = h.stashed.lock().unwrap().take().unwrap();
+        let (st, _) = m.send("POST", &format!("{URL}/v1/swap"), Some(&body), "x").unwrap();
+        assert_eq!(st, 200);
+        assert!(b.send(URL, "sat", 5).is_err(), "nothing is left to send");
+        let v = b.run(&op).unwrap();
+        assert!(v["token"].is_string(), "{v}");
+        assert_eq!(bal(&b), 54);
+        assert_eq!(b.read(|s| s.mints[URL].pending.len()), 1);
+    }
+
+    /// #3 (probe F3): swaps answered with 500 leave no counters behind uncounted: the send is
+    /// kept, and a restore afterwards finds every coin.
+    #[test]
+    fn failed_sends_leave_no_gap_a_restore_cannot_cross() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let b = one_coin(&d, &m, &h, "b.json", 1024);
+        h.fail500_swap.store(true, Ordering::SeqCst);
+        for _ in 0..11 {
+            assert!(b.send(URL, "sat", 1).is_err());
+        }
+        let k = m.id.to_string();
+        assert!(b.read(|s| Wallet::unsettled(s, &k)) < (RESTORE_BATCH * RESTORE_GAP_BATCHES) as usize);
+        assert_eq!(b.read(|s| s.ops.len()), 1, "one send holds the coin; the others had nothing to send");
+        h.fail500_swap.store(false, Ordering::SeqCst);
+        let send = b.read(|s| s.ops[0].id.clone());
+        assert!(b.run(&send).unwrap()["token"].is_string());
+        let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        b.run(&op).unwrap();
+        let c = wallet(&d, "c.json", &m);
+        c.restore_from_phrase(&words(&b), &[URL.to_string()], false).unwrap();
+        // Everything B holds, and the 1 sat token nobody redeemed yet.
+        assert_eq!(bal(&c), bal(&b) + 1);
+    }
+
+    /// #3: outputs let go of when the mint can't be asked about them count as at stake, and the
+    /// next operation there asks the mint and frees them.
+    #[test]
+    fn lost_counters_are_counted_then_settled() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let b = one_coin(&d, &m, &h, "b.json", 64);
+        let k = m.id.to_string();
+        let before = counter(&b, &m);
+        *h.refuse_swap.lock().unwrap() = Some(("Transaction unbalanced".into(), 11002));
+        m.s.lock().unwrap().fail_restore = 1;
+        let e = b.send(URL, "sat", 10).unwrap_err();
+        assert!(e.contains("back in the wallet"), "{e}");
+        assert_eq!(bal(&b), 64);
+        let lost = b.read(|s| s.lost.get(&k).map_or(0, |l| l.len()));
+        assert!(lost > 0);
+        assert_eq!(b.read(|s| Wallet::unsettled(s, &k)), lost);
+        *h.refuse_swap.lock().unwrap() = None;
+        // The next send asks the mint first: the lost counters are free again and reused.
+        assert!(b.send(URL, "sat", 10).unwrap()["token"].is_string());
+        assert!(b.read(|s| s.lost.is_empty()));
+        assert!(counter(&b, &m) <= before + lost as u32 + 1, "counter {} before {before}", counter(&b, &m));
+    }
+
+    /// #4 (probe F4): an invoice is never handed out for an operation that went while its quote
+    /// was asked for.
+    #[test]
+    fn no_invoice_for_an_operation_gone_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let w = Arc::new(on(&d, "w.json", &h));
+        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 500, USER).unwrap();
+        let weak = Arc::downgrade(&w);
+        let id = op.clone();
+        *h.hook.lock().unwrap() = Some(Box::new(move || {
+            weak.upgrade().unwrap().change(|s| {
+                s.ops.retain(|o| o.id != id);
+                Ok(())
+            })
+            .unwrap();
+        }));
+        assert_eq!(w.mint_invoice(&op).unwrap_err(), ALREADY_DONE);
+    }
+
+    /// #4: removing a mint waits for the operation running there.
+    #[test]
+    fn removing_a_mint_waits_for_its_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let w = Arc::new(on(&d, "w.json", &h));
+        let lock = w.mint_lock(URL);
+        let g = lock.lock().unwrap();
+        let w2 = w.clone();
+        let t = std::thread::spawn(move || w2.remove_mint(URL, false));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(w.read(|s| s.mints.contains_key(URL)), "removed while an operation held the mint");
+        drop(g);
+        t.join().unwrap().unwrap();
+        assert!(w.read(|s| !s.mints.contains_key(URL)));
+    }
+
+    /// #5 (probe F5): the same keysets under another URL are refused, and the first mint keeps
+    /// working.
+    #[test]
+    fn the_same_keysets_under_another_url_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let a = on(&d, "a.json", &h);
+        mint(&a, &m, 100);
+        let b = Wallet::open(d.path().join("b.json"), h.clone(), h.clone(), Arc::new(|_: &str| {})).unwrap();
+        b.restore_from_phrase(&words(&a), &[URL.to_string()], false).unwrap();
+        let e = b.add_mint(EVIL, Route::Tor).unwrap_err();
+        assert!(e.contains("same keysets"), "{e}");
+        let r = b.restore_from_phrase(&words(&a), &[EVIL.to_string()], true).unwrap();
+        assert_eq!(r["mints"][0]["ok"], false, "{r}");
+        assert!(b.send(URL, "sat", 37).unwrap()["token"].is_string());
+        let (op, _) = b.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        assert_eq!(b.run(&op).unwrap()["state"], "done");
+    }
+
+    /// #6 (probe F6): a token an app spent and settled isn't taken back by a restore while its
+    /// coins are unspent; once the recipient redeemed it, the wallet forgets it.
+    #[test]
+    fn a_settled_token_is_not_restored_and_is_forgotten_once_redeemed() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 100);
+        let g = w.request_grant("app", URL, "sat", 50, "day", "x").unwrap();
+        w.decide_grant(&g.id, GrantState::Active).unwrap();
+        let t = w.spend("app", &g.id, 20).unwrap()["token"].as_str().unwrap().to_string();
+        w.settle("app", &t, "").unwrap();
+        let before = bal(&w);
+        w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(bal(&w), before, "the settled token was taken back");
+        assert!(w.read(|s| !s.mints[URL].gone.is_empty()));
+        // The recipient redeems it; the next lookup forgets it.
+        let r = wallet(&d, "r.json", &m);
+        let op = r.receive(&t, USER, false, "receive", None, None).unwrap();
+        r.run(&op).unwrap();
+        w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(bal(&w), before);
+        assert!(w.read(|s| s.mints[URL].gone.is_empty()));
+    }
+
+    /// #7: an app may have only a few unpaid top-ups open; quotes expired unpaid go; waiting for a
+    /// payment doesn't hold the mint's lock.
+    #[test]
+    fn open_quotes_are_bounded_and_expire() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = Arc::new(wallet(&d, "w.json", &m));
+        for _ in 0..MAX_APP_QUOTES {
+            w.prepare_mint(URL, "bolt11", "sat", 10, "app").unwrap();
+        }
+        assert!(w.prepare_mint(URL, "bolt11", "sat", 10, "app").unwrap_err().starts_with("busy"));
+        w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        // Two invoices asked for, both expired long ago; one of them was paid.
+        let (unpaid, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        w.mint_invoice(&unpaid).unwrap();
+        m.s.lock().unwrap().auto_pay = true;
+        let (paid, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        w.mint_invoice(&paid).unwrap();
+        m.s.lock().unwrap().auto_pay = false;
+        w.change(|s| {
+            for o in s.ops.iter_mut().filter(|o| o.id == unpaid || o.id == paid) {
+                if let OpKind::Mint { expiry, .. } = &mut o.kind {
+                    *expiry = Some(1);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        w.expire_quotes();
+        assert!(w.read(|s| !s.ops.iter().any(|o| o.id == unpaid)));
+        assert!(w.read(|s| s.ops.iter().any(|o| o.id == paid)));
+        // A run waiting for a payment leaves the mint's lock free.
+        let (waits, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        let w2 = w.clone();
+        let t = std::thread::spawn(move || w2.run(&waits));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(w.mint_lock(URL).try_lock().is_ok(), "the run holds the mint's lock while it waits");
+        assert_eq!(t.join().unwrap().unwrap()["state"], "unpaid");
+    }
+
+    /// #8: an invoice of a method that shows no state but nothing paid counts as unpaid.
+    #[test]
+    fn a_stateless_unpaid_quote_doesnt_keep_its_mint() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let w = on(&d, "w.json", &h);
+        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 10, USER).unwrap();
+        w.mint_invoice(&op).unwrap();
+        h.stateless_quotes.store(true, Ordering::SeqCst);
+        w.remove_mint(URL, false).unwrap();
+        assert!(w.read(|s| s.mints.is_empty() && s.ops.is_empty()));
+    }
+
+    /// #9: a phrase switched away from and back to doesn't reuse the counters of its own
+    /// operations still under way.
+    #[test]
+    fn switching_phrases_back_keeps_clear_of_pending_outputs() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 64);
+        let a_words = words(&w);
+        let t = token(&d, &m, "src.json", 32);
+        // Written down, not run: its outputs hold counters of phrase A.
+        let op = w.receive(&t, USER, false, "receive", None, None).unwrap();
+        let held: BTreeSet<String> = w.read(|s| s.ops[0].outputs.iter().map(|o| o.b.clone()).collect());
+        let other = wallet(&d, "o.json", &m);
+        w.restore_from_phrase(&words(&other), &[URL.to_string()], true).unwrap();
+        w.restore_from_phrase(&a_words, &[URL.to_string()], true).unwrap();
+        let max_held = w.read(|s| s.ops[0].outputs.iter().filter_map(|o| o.counter).max().unwrap());
+        assert!(counter(&w, &m) > max_held, "counter {} held up to {max_held}", counter(&w, &m));
+        mint(&w, &m, 16);
+        let made: BTreeSet<String> = w.read(|s| s.ops.iter().flat_map(|o| o.outputs.iter().map(|x| x.b.clone())).collect());
+        assert!(made.is_superset(&held));
+        assert_eq!(w.run(&op).unwrap()["state"], "done");
+    }
+
+    /// #11: a send whose coins were spent elsewhere is an error, never "done" without a token.
+    #[test]
+    fn a_send_of_coins_spent_elsewhere_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = Rot::new(&m);
+        let w = one_coin(&d, &m, &h, "w.json", 64);
+        {
+            let ys: Vec<String> = w.read(|s| s.mints[URL].proofs.iter().map(|p| p.y().unwrap().to_hex()).collect());
+            m.s.lock().unwrap().spent.extend(ys);
+        }
+        let e = w.send(URL, "sat", 10).unwrap_err();
+        assert!(e.contains("spent elsewhere"), "{e}");
+    }
 }

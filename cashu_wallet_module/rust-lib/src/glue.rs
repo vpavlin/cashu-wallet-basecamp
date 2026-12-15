@@ -562,6 +562,7 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(3));
                     w.prune();
+                    w.expire_quotes();
                     for op in w.interrupted() {
                         if let Err(e) = w.run(&op) {
                             eprintln!("[cashu_wallet] operation {op} still waits: {e}");
@@ -570,6 +571,8 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                     // A Lightning payment can stay pending for a while: look again every two minutes.
                     loop {
                         std::thread::sleep(Duration::from_secs(120));
+                        // Invoices that expired unpaid go (round 4, #7).
+                        w.expire_quotes();
                         for op in w.retryable() {
                             match w.run(&op) {
                                 Ok(_) => emit_changed("wallet"),

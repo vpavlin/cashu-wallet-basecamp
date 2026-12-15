@@ -228,3 +228,106 @@ fn p5_a_paid_top_up_keeps_its_mint() {
     assert_eq!(w.run(&op).unwrap()["state"], "done");
     assert_eq!(bal(&w, &a), 100);
 }
+
+// ---- round 4 (review of 0.2.3) ----
+// A third mint that the test rotates: MINT_C=http://127.0.0.1:3403 and ROTATE_C=<a command
+// that rotates its sat keyset and returns once the new one is active>.
+
+fn rot_env() -> Option<(String, String)> {
+    let v = (|| Some((std::env::var("MINT_C").ok()?, std::env::var("ROTATE_C").ok()?)))();
+    if v.is_none() {
+        eprintln!("SKIPPED: set MINT_C and ROTATE_C to run the keyset rotation tests");
+    }
+    v
+}
+fn rotate(cmd: &str) {
+    let out = std::process::Command::new(cmd).output().unwrap();
+    assert!(out.status.success(), "rotation failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// #1: a token written down before the mint rotated its keyset is received on the new one.
+#[test]
+fn r4_a_token_is_received_across_a_rotation() {
+    let Some((c, rot)) = rot_env() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let src = open(d.path());
+    let c = add(&src, &c);
+    fund(&src, &c, 64);
+    let tok = src.send(&c, "sat", 20).unwrap()["token"].as_str().unwrap().to_string();
+    let d2 = tempfile::tempdir().unwrap();
+    let w = open(d2.path());
+    add(&w, &c);
+    let op = w.receive(&tok, USER, false, "receive", None, None).unwrap();
+    rotate(&rot);
+    let r = w.run(&op);
+    eprintln!("receive across the rotation: {r:?}");
+    assert_eq!(r.unwrap()["state"], "done");
+    assert!(bal(&w, &c) > 0);
+    let k = active(&w, &c);
+    assert!(w.read(|s| s.mints[&c].proofs.iter().all(|p| p.keyset_id.to_string() == k)));
+}
+
+/// #1: a paid top-up whose outputs were made on the keyset the mint then rotated out mints on
+/// the new one.
+#[test]
+fn r4_a_paid_top_up_mints_across_a_rotation() {
+    let Some((c, rot)) = rot_env() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let w = open(d.path());
+    let c = add(&w, &c);
+    let (op, _) = w.prepare_mint(&c, "bolt11", "sat", 100, USER).unwrap();
+    w.mint_invoice(&op).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3)); // the fake backend pays it
+    let k = Id::from_str(&active(&w, &c)).unwrap();
+    w.change(|s| {
+        let outs = Wallet::make_outputs(s, k, &split(100), false, USER)?;
+        s.ops.iter_mut().find(|o| o.id == op).unwrap().outputs = outs;
+        Ok(())
+    })
+    .unwrap();
+    rotate(&rot);
+    let r = w.run(&op);
+    eprintln!("top-up across the rotation: {r:?}");
+    assert_eq!(r.unwrap()["state"], "done");
+    assert_eq!(bal(&w, &c), 100);
+}
+
+/// #1: right after a rotation (the wallet still takes the old keyset for active) a send goes
+/// through on the new one, and everything comes back from the phrase.
+#[test]
+fn r4_a_send_right_after_a_rotation() {
+    let Some((c, rot)) = rot_env() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let w = open(d.path());
+    let c = add(&w, &c);
+    fund(&w, &c, 200);
+    rotate(&rot);
+    // Several sends: at least one needs a swap (change).
+    for amount in [7, 13, 50] {
+        let v = w.send(&c, "sat", amount);
+        eprintln!("send {amount}: {v:?}");
+        assert!(v.unwrap()["token"].is_string());
+    }
+    let d2 = tempfile::tempdir().unwrap();
+    let w2 = open(d2.path());
+    w2.restore_from_phrase(&words(&w), &[c.clone()], false).unwrap();
+    // The tokens nobody redeemed come back too.
+    assert!(bal(&w2, &c) >= bal(&w, &c) + 70 - 5, "{} vs {}", bal(&w2, &c), bal(&w, &c));
+}
+
+/// #6: a token an app spent and settled isn't taken back by a restore of the same phrase.
+#[test]
+fn r4_a_settled_token_is_not_restored() {
+    let Some((a, _)) = env() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let w = open(d.path());
+    let a = add(&w, &a);
+    fund(&w, &a, 100);
+    let g = w.request_grant("app", &a, "sat", 50, "day", "x").unwrap();
+    w.decide_grant(&g.id, crate::grants::GrantState::Active).unwrap();
+    let t = w.spend("app", &g.id, 20).unwrap()["token"].as_str().unwrap().to_string();
+    w.settle("app", &t, "").unwrap();
+    let before = bal(&w, &a);
+    w.restore_from_phrase(&words(&w), &[a.clone()], true).unwrap();
+    assert_eq!(bal(&w, &a), before);
+}
