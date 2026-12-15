@@ -49,6 +49,77 @@ Item {
     property bool moveNoteBad: false
     // what the user picked in each list, by key: the lists are rebuilt on every refresh (balances
     // change), and a rebuilt list would otherwise jump back to its first entry
+    // ── backup (recovery phrase) ──
+    property string phraseWords: ""     // shown only after the user asked to see them
+    property var checkAt: [2, 9]          // the two words asked back (0-based)
+    property string backupNote: ""
+    property bool backupNoteBad: false
+    property bool restoring: false
+    property string restoreNote: ""
+    property bool restoreNoteBad: false
+    property bool upgrading: false
+    function backup() { return st.backup || ({ needed: false, legacyCoins: 0, legacyAmount: {} }) }
+    function words(t) { return String(t || "").trim().toLowerCase().split(/\s+/).filter(function (w) { return w.length > 0 }) }
+    function showPhrase() {
+        call("backup_phrase", [], function (v) {
+            if (!v || !v.ok) { backupNote = (v && v.error) || "The wallet didn't answer."; backupNoteBad = true; return }
+            phraseWords = v.words || ""
+            var n = words(phraseWords).length, a = Math.floor(Math.random() * n), b = Math.floor(Math.random() * (n - 1))
+            if (b >= a) b++
+            checkAt = a < b ? [a, b] : [b, a]
+            backupNote = ""
+        })
+    }
+    function hidePhrase() { phraseWords = ""; check1.text = ""; check2.text = "" }
+    function checked() {
+        var w = words(phraseWords)
+        return w.length > 0 && words(check1.text)[0] === w[checkAt[0]] && words(check2.text)[0] === w[checkAt[1]]
+    }
+    function confirmPhrase() {
+        call("phrase_confirmed", [true], function (v) {
+            if (!v || !v.ok) { backupNote = (v && v.error) || "The wallet didn't answer."; backupNoteBad = true; return }
+            hidePhrase(); backupNoteBad = false
+            backupNote = "Backed up. Keep the paper somewhere safe: anyone who reads it can take your coins."
+            refresh()
+        })
+    }
+    function knownMints() {
+        var out = (st.mints || []).map(function (m) { return m.url })
+        ;["https://mint.minibits.cash/Bitcoin", "https://mint.cubabitcoin.org", "https://cashu.cz"].forEach(function (u) { if (out.indexOf(u) < 0) out.push(u) })
+        return out
+    }
+    function hasCoins() { return accounts().some(function (a) { return a.amount > 0 }) || pendingOut().length > 0 }
+    function restore() {
+        var ms = String(restoreMints.text).split(/[\s,]+/).filter(function (u) { return u.length > 0 })
+        restoring = true; restoreNote = ""; restoreNoteBad = false
+        call("restore_from_phrase", [words(restoreWords.text).join(" "), JSON.stringify(ms), hasCoins()], function (v) {
+            track(v, "Restore", function (r) {
+                restoring = false
+                var found = 0, bad = []
+                ;(r.mints || []).forEach(function (m) {
+                    if (!m.ok) bad.push(shortUrl(m.mint) + ": " + m.error)
+                    else for (var u in (m.restored || {})) if (u === "sat") found += Number(m.restored[u])
+                })
+                restoreNoteBad = bad.length > 0
+                restoreNote = (found > 0 ? "Restored " + amountText(found, "sat") + "." : "No unspent coins of this phrase at these mints.")
+                            + (bad.length ? " Not reached: " + bad.join("; ") + ". Try those again later." : "")
+                if (!bad.length) restoreWords.text = ""
+            }, function (e) { restoring = false; restoreNote = e; restoreNoteBad = true })
+        })
+    }
+    function makeRestorable() {
+        upgrading = true
+        call("make_restorable", [], function (v) {
+            track(v, "Make restorable", function (r) {
+                upgrading = false
+                var bad = (r.mints || []).filter(function (m) { return !m.ok })
+                backupNoteBad = bad.length > 0
+                backupNote = bad.length ? "Some coins weren't swapped: " + bad.map(function (m) { return shortUrl(m.mint) + ": " + m.error }).join("; ")
+                                        : "Done: every coin can now be restored from your phrase."
+            }, function (e) { upgrading = false; backupNote = e; backupNoteBad = true })
+        })
+    }
+
     property string pickTop: ""
     property string pickSend: ""
     property string pickPay: ""
@@ -229,6 +300,8 @@ Item {
         case "sent": return "Sent as a token"
         case "lost": return "Lost" + (app ? " (" + app + ")" : "")
         case "paid": return "Paid a Lightning invoice (with its fee)"
+        case "restored": return "Restored from the recovery phrase"
+        case "made restorable": return "Swapped to restorable coins (with the mint's fee)"
         }
         return h.kind
     }
@@ -282,6 +355,14 @@ Item {
             actions: [ LogosButton { text: "Review"; compact: true; variant: LogosButton.Variant.Primary; onClicked: tabs.currentIndex = 4 } ]
         }
 
+        LogosNotice {
+            visible: root.loaded && root.backup().needed && tabs.currentIndex !== 6
+            Layout.fillWidth: true; severity: LogosNotice.Warning
+            title: "Back up your wallet"
+            message: "Write down your 12-word recovery phrase. Without it, a lost or broken computer means lost coins."
+            actions: [ LogosButton { text: "Back up"; compact: true; variant: LogosButton.Variant.Primary; onClicked: tabs.currentIndex = 6 } ]
+        }
+
         LogosTabBar {
             id: tabs
             Layout.fillWidth: true
@@ -291,6 +372,7 @@ Item {
             LogosTabButton { text: "Activity" }
             LogosTabButton { text: root.pendingGrants().length ? "Apps (" + root.pendingGrants().length + ")" : "Apps" }
             LogosTabButton { text: "Mints" }
+            LogosTabButton { text: root.backup().needed ? "Backup (!)" : "Backup" }
         }
 
         StackLayout {
@@ -840,6 +922,87 @@ Item {
                     }
                 }
             }
+
+            // ── Backup ──
+            Page {
+                LogosFrame {
+                    Layout.fillWidth: true
+                    contentItem: ColumnLayout {
+                        spacing: Theme.spacing.small
+                        RowLayout {
+                            Layout.fillWidth: true
+                            LogosText { textFormat: Text.PlainText; text: "Recovery phrase"; font.weight: Theme.typography.weightBold; Layout.fillWidth: true }
+                            LogosBadge { text: root.backup().needed ? "Not backed up" : "Backed up"; color: root.backup().needed ? root.cWarn : root.cGood }
+                        }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                    text: "Your coins live in this wallet, on this computer. The 12 words bring them back on another one: every coin the wallet makes is derived from them, and the mints can give them again. Write the words on paper, in order. Anyone who reads them can take your coins: no screenshots, no chats, no cloud notes." }
+                        RowLayout {
+                            visible: root.phraseWords === ""
+                            LogosButton { text: root.backup().needed ? "Show my recovery phrase" : "Show the phrase again"; variant: root.backup().needed ? LogosButton.Variant.Primary : LogosButton.Variant.Secondary; onClicked: root.showPhrase() }
+                        }
+                        PhraseView { visible: root.phraseWords !== ""; words: root.words(root.phraseWords) }
+                        RowLayout {
+                            visible: root.phraseWords !== ""
+                            spacing: Theme.spacing.small
+                            LogosCopyButton { value: root.phraseWords; onCopied: root.notify("Phrase copied", "Paste it only where you keep it safe, then clear the clipboard.", "wait") }
+                            LogosButton { text: "Hide"; compact: true; onClicked: root.hidePhrase() }
+                        }
+                        ColumnLayout {
+                            visible: root.phraseWords !== "" && root.backup().needed
+                            Layout.fillWidth: true; spacing: Theme.spacing.small
+                            LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.weight: Theme.typography.weightMedium
+                                        text: "Written down? Type word " + (root.checkAt[0] + 1) + " and word " + (root.checkAt[1] + 1) + " from your paper." }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: Theme.spacing.small
+                                LogosTextField { id: check1; Layout.fillWidth: true; placeholderText: "Word " + (root.checkAt[0] + 1) }
+                                LogosTextField { id: check2; Layout.fillWidth: true; placeholderText: "Word " + (root.checkAt[1] + 1) }
+                            }
+                            LogosButton { text: "I wrote it down"; variant: LogosButton.Variant.Primary; enabled: root.checked(); onClicked: root.confirmPhrase() }
+                        }
+                        StatusLine { text: root.backupNote; color: root.backupNoteBad ? root.cBad : root.cSec }
+                    }
+                }
+
+                LogosFrame {
+                    visible: Number(root.backup().legacyCoins || 0) > 0
+                    Layout.fillWidth: true
+                    contentItem: ColumnLayout {
+                        spacing: Theme.spacing.small
+                        LogosText { textFormat: Text.PlainText; text: "Coins from before the phrase"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                    text: root.amountText((root.backup().legacyAmount || {}).sat || 0, "sat") + " in " + root.backup().legacyCoins + (root.backup().legacyCoins === 1 ? " coin" : " coins")
+                                          + " came in before this wallet had a recovery phrase, so the phrase can't bring them back. Swap them for new coins made from the phrase: each mint keeps its usual fee for the swap." }
+                        LogosButton { text: "Make them restorable"; enabled: !root.upgrading; onClicked: root.makeRestorable() }
+                        StatusLine { busy: root.upgrading; text: root.upgrading ? "Swapping at the mints…" : ""; color: root.cSec }
+                    }
+                }
+
+                LogosFrame {
+                    Layout.fillWidth: true
+                    contentItem: ColumnLayout {
+                        spacing: Theme.spacing.small
+                        LogosText { textFormat: Text.PlainText; text: "Restore from a phrase"; font.weight: Theme.typography.weightBold }
+                        LogosText { textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                    text: "Type or paste the 12 words. The phrase doesn't say which mints it was used with, so list them below (one per line): the wallet asks each one for the coins it issued to this phrase and keeps those not spent yet. The restored phrase becomes this wallet's." }
+                        LogosTextArea { id: restoreWords; Layout.fillWidth: true; Layout.preferredHeight: 72; wrapMode: TextArea.Wrap; placeholderText: "word1 word2 word3 …" }
+                        PhraseView { visible: root.words(restoreWords.text).length > 0; words: root.words(restoreWords.text) }
+                        LogosText { textFormat: Text.PlainText; text: "Mints"; color: root.cSec; font.pixelSize: Theme.typography.secondaryText }
+                        LogosTextArea { id: restoreMints; Layout.fillWidth: true; Layout.preferredHeight: 96; wrapMode: TextArea.WrapAnywhere; text: root.knownMints().join("\n") }
+                        LogosNotice {
+                            visible: root.hasCoins()
+                            Layout.fillWidth: true; severity: LogosNotice.Warning
+                            title: "This wallet already has coins"
+                            message: "They stay, but a new phrase replaces this wallet's: back up the new phrase, and the old coins can be made restorable afterwards."
+                        }
+                        LogosButton {
+                            text: "Restore"; variant: LogosButton.Variant.Primary
+                            enabled: !root.restoring && [12, 15, 18, 21, 24].indexOf(root.words(restoreWords.text).length) >= 0 && restoreMints.text.trim().length > 8
+                            onClicked: root.restore()
+                        }
+                        StatusLine { busy: root.restoring; text: root.restoring ? "Asking the mints… (over Tor this can take a few minutes)" : root.restoreNote; color: root.restoreNoteBad ? root.cBad : root.cSec }
+                    }
+                }
+            }
         }
     }
 
@@ -883,6 +1046,34 @@ Item {
             width: Math.min(root.columnWidth, room)
             x: (room - width) / 2
             spacing: Theme.spacing.medium
+        }
+    }
+
+    // A recovery phrase, numbered as it is typed back. Plain text: the words are the user's.
+    component PhraseView: GridLayout {
+        property var words: []
+        Layout.fillWidth: true
+        columns: width < 380 ? 2 : 3
+        columnSpacing: Theme.spacing.small
+        rowSpacing: Theme.spacing.small
+        Repeater {
+            model: parent.words
+            delegate: Rectangle {
+                required property int index
+                required property var modelData
+                Layout.fillWidth: true
+                implicitHeight: 34
+                radius: 6
+                color: Theme.palette.backgroundSecondary
+                border.color: Theme.palette.borderSecondary
+                border.width: 1
+                RowLayout {
+                    anchors.fill: parent; anchors.leftMargin: 10; anchors.rightMargin: 10
+                    spacing: Theme.spacing.small
+                    LogosText { textFormat: Text.PlainText; text: index + 1; color: root.cTert; Layout.preferredWidth: 18 }
+                    LogosText { textFormat: Text.PlainText; text: modelData; font.family: Theme.typography.mono; Layout.fillWidth: true; elide: Text.ElideRight }
+                }
+            }
         }
     }
 

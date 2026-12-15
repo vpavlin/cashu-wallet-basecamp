@@ -1,11 +1,11 @@
 {
   "name": "cashu_wallet_ui",
   "display_name": "Cashu Wallet",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "type": "ui_qml",
   "interface": "universal",
   "category": "wallet",
-  "description": "A Cashu e-cash wallet for Logos: balance, top up over Lightning, receive and send e-cash tokens (with QR codes), and decide which apps may spend how much, from which mint. Mints are reached through Tor. A view over cashu_wallet_module, through its own backend module.",
+  "description": "A Cashu e-cash wallet for Logos: balance, top up over Lightning, receive and send e-cash tokens (with QR codes), and decide which apps may spend how much, from which mint. A 12-word recovery phrase backs the wallet up and restores it on another computer. Mints are reached through Tor. A view over cashu_wallet_module, through its own backend module.",
   "author": "vpavlin",
   "main": "cashu_wallet_ui_plugin",
   "backend": "module",
