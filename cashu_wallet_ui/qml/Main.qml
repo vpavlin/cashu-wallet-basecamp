@@ -936,7 +936,7 @@ Item {
                                 Layout.fillWidth: true; spacing: Theme.spacing.small
                                 LogosText { textFormat: Text.PlainText; text: modelData.name || root.shortUrl(modelData.url); font.weight: Theme.typography.weightBold; Layout.fillWidth: true; elide: Text.ElideRight }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
-                                LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { if (!v || !v.ok) root.notify("Couldn't remove it", v && v.error || "failed", true); root.refresh() }) }
+                                LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { root.track(v, "Couldn't remove it", null, function (e) { root.notify("Couldn't remove it", e, true) }) }) }
                             }
                             LogosText { textFormat: Text.PlainText; text: modelData.url; color: root.cTert; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle; Layout.fillWidth: true }
                             LogosText {
