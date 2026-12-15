@@ -93,6 +93,18 @@ pub trait CashuWalletModule: Send + Sync + 'static {
     /// Step two: pays the quoted move `operation` from `from`, costing at most `max`. The user
     /// only. A job, like move_sats.
     fn confirm_move(&self, operation: String, from: String, max: i64) -> String;
+    /// The recovery phrase, to show the user once they asked to see it. The user only.
+    /// `{ ok, words, source, createdAt }`. `status().backup.needed` says whether it's written down.
+    fn backup_phrase(&self) -> String;
+    /// The user wrote the phrase down (or not). The user only.
+    fn phrase_confirmed(&self, confirmed: bool) -> String;
+    /// Restores the coins of a recovery phrase from `mints` (a JSON array of mint URLs: the
+    /// phrase doesn't say which mints it was used with). Refused while the wallet holds coins
+    /// unless `force`. The user only. A job: `{ mints: [{ mint, ok, restored | error }] }`.
+    fn restore_from_phrase(&self, words: String, mints: String, force: bool) -> String;
+    /// Swaps coins made before the phrase existed for coins it can restore (each mint keeps its
+    /// input fee). The user only. A job: `{ mints: [{ mint, unit, ok, amount | error }] }`.
+    fn make_restorable(&self) -> String;
 
     fn on_context_ready(&self, _ctx: &RustModuleContext) {}
 }
@@ -482,6 +494,32 @@ impl CashuWalletModule for CashuWalletModuleImpl {
                 let melt = w.confirm_move(&operation, &from, max)?;
                 w.run(&melt)
             })
+        })
+    }
+
+    fn backup_phrase(&self) -> String {
+        self.user(|w| w.backup_phrase())
+    }
+
+    fn phrase_confirmed(&self, confirmed: bool) -> String {
+        self.user(|w| w.phrase_confirmed(confirmed).map(|_| json!({})))
+    }
+
+    fn restore_from_phrase(&self, words: String, mints: String, force: bool) -> String {
+        self.user(|w| {
+            let mints: Vec<String> = serde_json::from_str(&mints).map_err(|_| "mints: a JSON array of mint URLs".to_string())?;
+            if mints.len() > 32 {
+                return Err("at most 32 mints at once".into());
+            }
+            let w = w.clone();
+            self.job_start(USER, move || w.restore_from_phrase(&words, &mints, force))
+        })
+    }
+
+    fn make_restorable(&self) -> String {
+        self.user(|w| {
+            let w = w.clone();
+            self.job_start(USER, move || w.make_restorable())
         })
     }
 

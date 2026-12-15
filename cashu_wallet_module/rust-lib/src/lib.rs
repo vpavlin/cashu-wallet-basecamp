@@ -4,6 +4,7 @@
 pub mod grants;
 pub mod http;
 pub mod mint;
+pub mod seed;
 pub mod wallet;
 
 #[cfg(feature = "logos_module")]

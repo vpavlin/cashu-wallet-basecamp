@@ -13,6 +13,8 @@ crate-type = ["staticlib", "rlib"]
 # Provided by logos-module-builder at build time (staged into ../logos-rust-sdk-src).
 logos-rust-sdk = { path = "../logos-rust-sdk-src", optional = true }
 base64 = "0.22"
+# BIP39 recovery phrase (NUT-13 seed). No rand feature: entropy comes from getrandom.
+bip39 = { version = "2.2", default-features = false, features = ["std"] }
 cashu = { version = "0.18", default-features = false, features = ["wallet"] }
 getrandom = "0.3"
 hex = "0.4.3"
