@@ -112,12 +112,26 @@ impl<'a> MintClient<'a> {
     }
 }
 
-/// Paid, for any method: bolt11's `state`, or the custom methods' `amount_paid`.
+/// Paid, for any method: bolt11's `state`, the custom methods' `amount_paid`, or the older
+/// `paid: true` (round 5, #4).
 pub fn quote_paid(q: &Value, amount: u64) -> bool {
-    matches!(q["state"].as_str(), Some("PAID") | Some("ISSUED")) || q["amount_paid"].as_u64().is_some_and(|p| p >= amount)
+    matches!(q["state"].as_str(), Some("PAID") | Some("ISSUED")) || q["amount_paid"].as_u64().is_some_and(|p| p >= amount) || q["paid"].as_bool() == Some(true) || q["issued"].as_bool() == Some(true)
 }
 
 /// Already turned into coins (a mint call whose answer we lost).
 pub fn quote_issued(q: &Value, amount: u64) -> bool {
-    q["state"].as_str() == Some("ISSUED") || q["amount_issued"].as_u64().is_some_and(|p| p >= amount)
+    q["state"].as_str() == Some("ISSUED") || q["amount_issued"].as_u64().is_some_and(|p| p >= amount) || q["issued"].as_bool() == Some(true)
+}
+
+/// The mint says explicitly that nobody paid the quote: bolt11's `UNPAID`, the older
+/// `paid: false`, or a custom method (no state) with nothing paid. Anything else (no answer,
+/// a state we don't know, something paid) is not taken as unpaid (round 5, #4).
+pub fn quote_unpaid(q: &Value) -> bool {
+    if q["issued"].as_bool() == Some(true) || q["paid"].as_bool() == Some(true) || q["amount_issued"].as_u64().is_some_and(|x| x > 0) {
+        return false;
+    }
+    match q["state"].as_str() {
+        Some(st) => st == "UNPAID",
+        None => q["paid"].as_bool() == Some(false) || q["amount_paid"].as_u64() == Some(0),
+    }
 }

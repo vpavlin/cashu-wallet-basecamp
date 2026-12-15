@@ -331,3 +331,67 @@ fn r4_a_settled_token_is_not_restored() {
     w.restore_from_phrase(&words(&w), &[a.clone()], true).unwrap();
     assert_eq!(bal(&w, &a), before);
 }
+
+/// Round 5 (review of 0.2.4), live: a token whose coins are locked to someone else (P2PK) is
+/// refused by the mint for its own coins (cdk 0.18.8: code 20008) and dropped, not kept and
+/// retried for ever.
+#[test]
+fn r5_a_locked_token_is_dropped_not_kept() {
+    let Some((a, _)) = env() else { return };
+    use cashu::nuts::nut10::{Kind, Secret as N10, SecretData};
+    let d = tempfile::tempdir().unwrap();
+    let w = open(d.path());
+    let a = add(&w, &a);
+    let net = Direct::default();
+    let c = MintClient::new(&net, &a, "x");
+    let ks = active(&w, &a);
+    let id = Id::from_str(&ks).unwrap();
+    let keys = c.keys(&ks).unwrap().keys;
+    let lock = SecretKey::generate();
+    let q = c.mint_quote("bolt11", 8, "sat", &lock.public_key(), &Value::Null).unwrap();
+    let qid = q["quote"].as_str().unwrap().to_string();
+    for _ in 0..40 {
+        if quote_paid(&c.mint_quote_state("bolt11", &qid).unwrap(), 8) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let other = SecretKey::generate().public_key();
+    let n10 = N10::new(Kind::P2PK, SecretData::new(other.to_hex(), None::<Vec<Vec<String>>>));
+    let secret: Secret = n10.try_into().unwrap();
+    let (b, r) = blind_message(&secret.to_bytes(), None).unwrap();
+    let mut req = MintRequest { quote: qid, outputs: vec![BlindedMessage::new(Amount::from(8u64), id, b)], signature: None };
+    req.sign(&lock).unwrap();
+    let sigs = c.mint("bolt11", &req).unwrap();
+    let p = construct_proofs(sigs, vec![r], vec![secret], &keys).unwrap();
+    let t = encode(&a, "sat", &p).unwrap();
+    let op = w.receive(&t, USER, false, "receive", None, None).unwrap();
+    assert!(w.run(&op).is_err());
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)), "a token refused for its own coins is kept");
+    assert_eq!(bal(&w, &a), 0);
+}
+
+/// Round 5, #3, live: a token an app spent and settled with change isn't credited back by a
+/// restore while the payee holds it unredeemed.
+#[test]
+fn r5_a_token_settled_with_change_is_not_restored() {
+    let Some((a, _)) = env() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let w = open(d.path());
+    let a = add(&w, &a);
+    fund(&w, &a, 100);
+    let g = w.request_grant("app", &a, "sat", 50, "day", "x").unwrap();
+    w.decide_grant(&g.id, crate::grants::GrantState::Active).unwrap();
+    let t = w.spend("app", &g.id, 20).unwrap()["token"].as_str().unwrap().to_string();
+    let d2 = tempfile::tempdir().unwrap();
+    let payee = open(d2.path());
+    add(&payee, &a);
+    fund(&payee, &a, 8); // more than 4: the mint may take an input fee
+    let change = payee.send(&a, "sat", 4).unwrap()["token"].as_str().unwrap().to_string();
+    let op = w.settle("app", &t, &change).unwrap().unwrap();
+    w.run(&op).unwrap();
+    let before = bal(&w, &a);
+    let r = w.restore_from_phrase(&words(&w), &[a.clone()], true).unwrap();
+    assert_eq!(r["mints"][0]["ok"], true, "{r}");
+    assert_eq!(bal(&w, &a), before, "the payee's unredeemed token was credited back");
+}

@@ -264,7 +264,10 @@ fn counters_are_written_down_batch_by_batch() {
     m.s.lock().unwrap().checkstate_budget = Some(0);
     let r = b.restore_from_phrase(&words(&a), &[URL.into()], false).unwrap();
     assert_eq!(r["mints"][0]["ok"], false, "{r}");
-    assert!(counter(&b, &m) >= RESTORE_BATCH * RESTORE_GAP_BATCHES, "counter {}", counter(&b, &m));
+    // Batch by batch (round 5, #1): the first batch's signatures are written down before its
+    // coins are asked about, so the counter is past it.
+    assert!(counter(&b, &m) >= RESTORE_BATCH, "counter {}", counter(&b, &m));
+    assert!(b.read(|s| s.scan_pos.get(URL).is_some_and(|p| p.keysets.values().any(|k| k.signed_to > 0))));
     // A lookup cut short is finished before any new output, and then rewinds to the phrase's
     // last coin (round 2, #1).
     assert!(b.read(|s| s.scan_floor.contains_key(URL)));
@@ -1262,8 +1265,9 @@ mod round4 {
         m.s.lock().unwrap().auto_pay = false;
         w.change(|s| {
             for o in s.ops.iter_mut().filter(|o| o.id == unpaid || o.id == paid) {
-                if let OpKind::Mint { expiry, .. } = &mut o.kind {
+                if let OpKind::Mint { expiry, due, .. } = &mut o.kind {
                     *expiry = Some(1);
+                    *due = Some(1);
                 }
             }
             Ok(())
@@ -1332,5 +1336,411 @@ mod round4 {
         }
         let e = w.send(URL, "sat", 10).unwrap_err();
         assert!(e.contains("spent elsewhere"), "{e}");
+    }
+}
+
+/// The fifth review round (wallet 0.2.4): each probe of the reviewer, now asserting the right
+/// behaviour.
+mod round5 {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    const USER_MINT: &str = "https://evil.test";
+
+    /// The plain mock, plus: swaps refused definitively, /v1/restore missing (404) or failing
+    /// (500), mint quotes in the older `paid: bool` format, and a second URL serving the same
+    /// mint (`USER_MINT`).
+    struct W {
+        m: Arc<Mock>,
+        refuse_swap: AtomicBool,
+        no_restore: AtomicBool,
+        restore500: AtomicBool,
+        legacy_quotes: AtomicBool,
+    }
+    impl Http for W {
+        fn send(&self, method: &str, url: &str, body: Option<&[u8]>, i: &str) -> Result<(u16, Vec<u8>), String> {
+            if let Some(p) = url.strip_prefix(USER_MINT) {
+                return self.send(method, &format!("{URL}{p}"), body, i);
+            }
+            let path = url.strip_prefix(URL).unwrap().to_string();
+            if method == "POST" && path == "/v1/swap" && self.refuse_swap.load(Ordering::SeqCst) {
+                return bad("Transaction unbalanced", 11002);
+            }
+            if method == "POST" && path == "/v1/restore" && self.no_restore.load(Ordering::SeqCst) {
+                return Ok((404, b"Not Found".to_vec()));
+            }
+            if method == "POST" && path == "/v1/restore" && self.restore500.load(Ordering::SeqCst) {
+                return Ok((500, b"internal error".to_vec()));
+            }
+            if self.legacy_quotes.load(Ordering::SeqCst) {
+                if method == "POST" && path == "/v1/mint/quote/bolt11" {
+                    let (st, b) = self.m.send(method, url, body, i)?;
+                    let mut v: Value = serde_json::from_slice(&b).unwrap();
+                    v.as_object_mut().unwrap().remove("state");
+                    v["paid"] = false.into();
+                    // The mint's clock says it expired an hour ago (or this device's runs fast).
+                    v["expiry"] = (now_ms() / 1000 - 3600).into();
+                    return Ok((st, v.to_string().into_bytes()));
+                }
+                if method == "GET" && path.starts_with("/v1/mint/quote/bolt11/") {
+                    let q = path.rsplit('/').next().unwrap();
+                    let (a, st) = self.m.s.lock().unwrap().quotes[q].clone();
+                    return okj(json!({ "quote": q, "amount": a, "request": "lnbcrt", "paid": st == "PAID" || st == "ISSUED", "expiry": now_ms() / 1000 - 3600 }));
+                }
+            }
+            self.m.send(method, url, body, i)
+        }
+    }
+    fn wrap(m: &Arc<Mock>) -> Arc<W> {
+        Arc::new(W {
+            m: m.clone(),
+            refuse_swap: AtomicBool::new(false),
+            no_restore: AtomicBool::new(false),
+            restore500: AtomicBool::new(false),
+            legacy_quotes: AtomicBool::new(false),
+        })
+    }
+    fn on(d: &tempfile::TempDir, name: &str, h: &Arc<W>) -> Wallet {
+        let w = Wallet::open(d.path().join(name), h.clone(), h.clone(), Arc::new(|_: &str| {})).unwrap();
+        w.add_mint(URL, Route::Tor).unwrap();
+        w
+    }
+    fn grant(w: &Wallet) -> String {
+        let g = w.request_grant("app", URL, "sat", 50, "day", "x").unwrap();
+        w.decide_grant(&g.id, GrantState::Active).unwrap();
+        g.id
+    }
+    /// Signatures for counters `from..from + n` of the wallet's phrase, as if another device (or
+    /// a long life) made them; all but `unspent` of them spent.
+    fn sign_many(w: &Wallet, m: &Arc<Mock>, from: u32, n: u32, unspent: u32) {
+        let seed = w.read(|s| s.seed.clone().unwrap().bytes().unwrap());
+        let mut s = m.s.lock().unwrap();
+        let k = &m.ks[&1];
+        for c in from..from + n {
+            let (secret, r) = derive(&seed, m.id, c).unwrap();
+            let (b, _) = blind_message(&secret.to_bytes(), Some(r)).unwrap();
+            let sig = BlindSignature::new(Amount::from(1u64), sign_message(k, &b).unwrap(), m.id, &b, k).unwrap();
+            s.signed.insert(b.to_hex(), sig);
+            if c >= from + unspent {
+                s.spent.insert(cashu::dhke::hash_to_curve(secret.as_bytes()).unwrap().to_hex());
+            }
+        }
+    }
+
+    /// #3 (probe A): a token an app settled with change isn't credited back by a lookup.
+    #[test]
+    fn a_token_settled_with_change_is_not_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 100);
+        let g = grant(&w);
+        let t = w.spend("app", &g, 20).unwrap()["token"].as_str().unwrap().to_string();
+        let payee = wallet(&d, "p.json", &m);
+        mint(&payee, &m, 4);
+        let change = payee.send(URL, "sat", 4).unwrap()["token"].as_str().unwrap().to_string();
+        let op = w.settle("app", &t, &change).unwrap().unwrap();
+        w.run(&op).unwrap();
+        let before = bal(&w);
+        assert_eq!(before, 84);
+        w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(bal(&w), before, "the payee's unredeemed token was credited back");
+    }
+
+    /// #3 (probe A2): settling with change that was spent already doesn't drop the token without
+    /// a trace either.
+    #[test]
+    fn a_token_settled_with_spent_change_is_not_restored() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 100);
+        let g = grant(&w);
+        let t = w.spend("app", &g, 20).unwrap()["token"].as_str().unwrap().to_string();
+        let other = wallet(&d, "o.json", &m);
+        mint(&other, &m, 4);
+        let spent = other.send(URL, "sat", 4).unwrap()["token"].as_str().unwrap().to_string();
+        let o2 = wallet(&d, "o2.json", &m);
+        let op = o2.receive(&spent, USER, false, "receive", None, None).unwrap();
+        o2.run(&op).unwrap();
+        let op = w.settle("app", &t, &spent).unwrap().unwrap();
+        let _ = w.run(&op);
+        assert!(w.read(|s| s.mints[URL].pending.is_empty() && !s.mints[URL].gone.is_empty()));
+        let before = bal(&w);
+        w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(bal(&w), before);
+    }
+
+    /// #2 (probe B): a mint without NUT-09 (its restore requests 404) never wedges the wallet with
+    /// lost counters: it is marked, nothing is kept as lost there, and sends work again once its
+    /// swaps do.
+    #[test]
+    fn a_mint_without_restore_never_wedges() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = wrap(&m);
+        let w = on(&d, "w.json", &h);
+        let src = wallet(&d, "src.json", &m);
+        mint(&src, &m, 64);
+        let t = src.send(URL, "sat", 64).unwrap()["token"].as_str().unwrap().to_string();
+        let op = w.receive(&t, "some_app", false, "receive", None, None).unwrap();
+        w.run(&op).unwrap();
+        h.no_restore.store(true, Ordering::SeqCst);
+        h.refuse_swap.store(true, Ordering::SeqCst);
+        for _ in 0..60 {
+            let e = w.send(URL, "sat", 1).unwrap_err();
+            assert!(!e.starts_with("busy"), "{e}");
+        }
+        let k = m.id.to_string();
+        assert!(w.read(|s| s.lost.get(&k).is_none_or(|l| l.is_empty())));
+        assert_eq!(w.read(|s| s.mints[URL].nut09), Some(false));
+        assert!(w.read(|s| s.mints[URL].notice.clone().unwrap_or_default().contains("NUT-09")));
+        h.refuse_swap.store(false, Ordering::SeqCst);
+        assert!(w.send(URL, "sat", 1).unwrap()["token"].is_string());
+        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
+        m.s.lock().unwrap().auto_pay = true;
+        assert_eq!(w.run(&op).unwrap()["state"], "done");
+    }
+
+    /// #2: a mint whose restore endpoint fails (500): lost counters count only up to
+    /// `LOST_SHARE`, so the user's own operations go on; an app that hits its cap is told why.
+    #[test]
+    fn lost_counters_count_only_up_to_a_share() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = wrap(&m);
+        let w = on(&d, "w.json", &h);
+        mint(&w, &m, 64);
+        let k = m.id.to_string();
+        h.restore500.store(true, Ordering::SeqCst);
+        w.change(|s| {
+            let c = s.counters[&k];
+            s.counters.insert(k.clone(), c + 450);
+            s.lost.insert(k.clone(), (c..c + 450).collect());
+            s.mints.get_mut(URL).unwrap().notice = Some("the mint's restore requests fail (500)".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(w.send(URL, "sat", 3).unwrap()["token"].is_string());
+        let id = Id::from_str(&k).unwrap();
+        let e = w.change(|s| Wallet::make_outputs(s, id, &[1; 10], false, "app")).unwrap_err();
+        assert!(e.starts_with("busy") && e.contains("restore requests fail"), "{e}");
+    }
+
+    /// #1 (probe C): a wallet whose phrase the mint signed more than 20 000 coins for (nearly all
+    /// spent) is looked up all the same: the few unspent coins come back, here and on a fresh
+    /// device, and the mint takes new outputs.
+    #[test]
+    fn a_long_lived_wallet_is_looked_up() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 64);
+        let base = counter(&w, &m);
+        sign_many(&w, &m, base, 20_001, 10);
+        w.change(|s| {
+            s.counters.insert(m.id.to_string(), base + 20_001);
+            Ok(())
+        })
+        .unwrap();
+        let r = w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(r["mints"][0]["ok"], true, "{r}");
+        assert_eq!(bal(&w), 64 + 10);
+        assert!(w.send(URL, "sat", 3).unwrap()["token"].is_string());
+        let d2 = tempfile::tempdir().unwrap();
+        let f = Wallet::open(d2.path().join("f.json"), m.clone(), m.clone(), Arc::new(|_: &str| {})).unwrap();
+        let r = f.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert_eq!(r["mints"][0]["ok"], true, "{r}");
+        // The 3 sent are in a token nobody redeemed yet: unspent, so a fresh device takes them too.
+        assert_eq!(bal(&f), 64 + 10);
+    }
+
+    /// #1: a lookup that needs more requests than one run allows goes on from where it stopped,
+    /// keeping what it found, instead of starting again at counter 0.
+    #[test]
+    fn a_lookup_cut_short_resumes() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let a = wallet(&d, "a.json", &m);
+        mint(&a, &m, 64);
+        let base = counter(&a, &m);
+        sign_many(&a, &m, base, 900, 900);
+        let b = Wallet::open(d.path().join("b.json"), m.clone(), m.clone(), Arc::new(|_: &str| {})).unwrap();
+        b.max_requests.store(4, Ordering::Relaxed);
+        let r = b.restore_from_phrase(&words(&a), &[URL.to_string()], false).unwrap();
+        assert_eq!(r["mints"][0]["ok"], false, "{r}");
+        let first = b.read(|s| s.scan_pos[URL].keysets[&m.id.to_string()].from);
+        assert_eq!(first, 4 * RESTORE_BATCH);
+        let got = bal(&b);
+        assert!(got > 0);
+        let r = b.restore_from_phrase(&words(&a), &[URL.to_string()], true).unwrap();
+        assert_eq!(r["mints"][0]["ok"], false, "{r}");
+        assert_eq!(b.read(|s| s.scan_pos[URL].keysets[&m.id.to_string()].from), 8 * RESTORE_BATCH);
+        // 14 requests in all (9 batches with coins, 5 empty): two more runs, then it is done.
+        for n in 0..2 {
+            let r = b.restore_from_phrase(&words(&a), &[URL.to_string()], true).unwrap();
+            assert_eq!(r["mints"][0]["ok"], n == 1, "{r}");
+        }
+        assert!(b.read(|s| !s.scan_pos.contains_key(URL) && s.scanned.contains(URL)));
+        assert_eq!(bal(&b), 64 + 900);
+        // The counter is one past the last signed one, so new coins are within a restore's reach.
+        assert_eq!(counter(&b, &m), base + 900);
+    }
+
+    /// #1: a lookup that keeps failing (the mint has no /v1/restore) stops blocking the mint
+    /// after a few tries over some time; meanwhile a send of coins as they are goes through.
+    #[test]
+    fn a_failing_lookup_doesnt_block_for_good() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = wrap(&m);
+        let w = on(&d, "w.json", &h);
+        mint(&w, &m, 64);
+        let ks: BTreeSet<String> = BTreeSet::from([m.id.to_string()]);
+        let c0 = counter(&w, &m);
+        w.change(|s| {
+            Wallet::need_lookup(s, URL, &ks);
+            Ok(())
+        })
+        .unwrap();
+        h.no_restore.store(true, Ordering::SeqCst);
+        // Coins handed over as they are need no outputs, so no lookup.
+        let coin = w.read(|s| u64::from(s.mints[URL].proofs[0].amount));
+        assert!(w.send(URL, "sat", coin).unwrap()["token"].is_string());
+        m.s.lock().unwrap().auto_pay = true;
+        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
+        for _ in 0..LOOKUP_TRIES + 1 {
+            assert!(w.run(&op).is_err());
+        }
+        assert!(w.read(|s| s.mints[URL].notice.clone().unwrap_or_default().starts_with(LOOKUP_NOTICE)));
+        // Some time later, the next try gives up waiting and carries on from the known counter.
+        w.change(|s| {
+            s.scan_pos.get_mut(URL).unwrap().first_fail = 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.run(&op).unwrap()["state"], "done");
+        assert!(counter(&w, &m) >= c0);
+        assert!(w.read(|s| s.scan_floor.is_empty()));
+    }
+
+    /// #4 (probe D): a mint answering quotes in the older `paid: bool` format: a paid top-up is
+    /// minted and never dropped; an unpaid one is dropped only once it is over by this device's
+    /// clock (received + at least an hour), whatever expiry the mint gave.
+    #[test]
+    fn older_quote_format_is_understood() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = wrap(&m);
+        let w = on(&d, "w.json", &h);
+        h.legacy_quotes.store(true, Ordering::SeqCst);
+        let (paid, _) = w.prepare_mint(URL, "bolt11", "sat", 50, USER).unwrap();
+        w.mint_invoice(&paid).unwrap();
+        let (unpaid, _) = w.prepare_mint(URL, "bolt11", "sat", 20, USER).unwrap();
+        w.mint_invoice(&unpaid).unwrap();
+        // The mint's expiry is in the past already: nothing is dropped right away.
+        w.expire_quotes();
+        assert!(w.read(|s| s.ops.iter().any(|o| o.id == unpaid)));
+        let q = w.read(|s| match &s.ops.iter().find(|o| o.id == paid).unwrap().kind {
+            OpKind::Mint { quote, .. } => quote.clone().unwrap(),
+            _ => unreachable!(),
+        });
+        m.s.lock().unwrap().quotes.get_mut(&q).unwrap().1 = "PAID".into();
+        assert_eq!(w.run(&paid).unwrap()["state"], "done");
+        assert_eq!(bal(&w), 50);
+        // An hour and more later (by this device's clock), the unpaid one goes.
+        w.change(|s| {
+            for o in s.ops.iter_mut() {
+                if let OpKind::Mint { due, .. } = &mut o.kind {
+                    *due = Some(1);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        w.expire_quotes();
+        assert!(w.read(|s| !s.ops.iter().any(|o| o.id == unpaid)));
+    }
+
+    /// Low: the invoice of a move is kept while a payment for it runs, even past its time.
+    #[test]
+    fn a_move_invoice_being_paid_is_not_expired() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        let (inv, _) = w.prepare_mint(URL, "bolt11", "sat", 20, USER).unwrap();
+        w.mint_invoice(&inv).unwrap();
+        w.change(|s| {
+            for o in s.ops.iter_mut() {
+                if let OpKind::Mint { due, target, .. } = &mut o.kind {
+                    *due = Some(1);
+                    *target = true;
+                }
+            }
+            let mut pay = s.ops[0].clone();
+            pay.id = "pay".into();
+            pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()) };
+            s.ops.push(pay);
+            Ok(())
+        })
+        .unwrap();
+        w.expire_quotes();
+        assert!(w.read(|s| s.ops.iter().any(|o| o.id == inv)));
+        w.change(|s| {
+            s.ops.retain(|o| o.id != "pay");
+            Ok(())
+        })
+        .unwrap();
+        w.expire_quotes();
+        assert!(w.read(|s| !s.ops.iter().any(|o| o.id == inv)));
+    }
+
+    /// Low: a mint the wallet added by itself (from a token) never keeps the user's own mint from
+    /// working: the user's mint keeps its keysets, the other is marked.
+    #[test]
+    fn an_auto_added_mint_never_blocks_the_users() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let h = wrap(&m);
+        let w = Wallet::open(d.path().join("w.json"), h.clone(), h.clone(), Arc::new(|_: &str| {})).unwrap();
+        // A token names URL: the wallet adds it by itself.
+        let src = wallet(&d, "src.json", &m);
+        mint(&src, &m, 16);
+        let t = src.send(URL, "sat", 16).unwrap()["token"].as_str().unwrap().to_string();
+        w.receive(&t, USER, true, "receive", None, None).unwrap();
+        assert!(w.read(|s| s.mints[URL].auto));
+        // The user adds the same keysets under the address they trust: it wins.
+        w.add_mint(USER_MINT, Route::Tor).unwrap();
+        assert!(w.read(|s| s.mints[USER_MINT].keysets.iter().any(|k| k.id == m.id)));
+        assert!(w.read(|s| s.mints[URL].keysets.is_empty() && s.mints[URL].notice.is_some()));
+        // The other way round stays refused: the auto-added one can't take the user's keysets.
+        let e = w.read(|s| Wallet::no_overlap(s, URL, &s.mints[USER_MINT].keysets.clone(), true)).unwrap_err();
+        assert!(e.contains("same keysets"), "{e}");
+    }
+
+    /// Low: an unfinished operation's output from an older version, without its counter, keeps a
+    /// lookup from freeing any counter (it could be one of them).
+    #[test]
+    fn an_output_without_its_counter_frees_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let m = Mock::new();
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 64);
+        let (op, _) = w.prepare_mint(URL, "bolt11", "sat", 8, USER).unwrap();
+        let k = m.id.to_string();
+        let c = counter(&w, &m);
+        w.change(|s| {
+            let id = Id::from_str(&k).unwrap();
+            let mut outs = Wallet::make_outputs(s, id, &[8], false, USER)?;
+            outs[0].counter = None;
+            s.ops.iter_mut().find(|o| o.id == op).unwrap().outputs = outs;
+            // A gap below the counter a lookup would otherwise free.
+            s.counters.insert(k.clone(), c + 50);
+            Ok(())
+        })
+        .unwrap();
+        w.restore_from_phrase(&words(&w), &[URL.to_string()], true).unwrap();
+        assert!(w.read(|s| s.spare.get(&k).is_none_or(|x| x.is_empty())));
+        assert!(counter(&w, &m) >= c + 50);
     }
 }
