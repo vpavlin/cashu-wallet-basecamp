@@ -6,14 +6,21 @@
         "tor_module": "tor_module"
       },
       "locked": {
-        "path": "../cashu_wallet_module",
-        "type": "path"
+        "dir": "cashu_wallet_module",
+        "lastModified": 1797328022,
+        "narHash": "sha256-KZB/2CpdiHnKtdWb+OSF8cyy9l7sA/ZfGd/H4LXSjJ0=",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
       },
       "original": {
-        "path": "../cashu_wallet_module",
-        "type": "path"
-      },
-      "parent": []
+        "dir": "cashu_wallet_module",
+        "owner": "vpavlin",
+        "repo": "cashu-wallet-basecamp",
+        "rev": "bf2f0b0f51baae99e5ab89ab62e5150ab8310619",
+        "type": "github"
+      }
     },
     "logos-cpp-sdk": {
       "inputs": {
