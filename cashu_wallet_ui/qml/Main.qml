@@ -919,7 +919,8 @@ Item {
                             LogosButton {
                                 text: "Add"; variant: LogosButton.Variant.Primary; enabled: mintUrl.text.trim().length > 8
                                 onClicked: root.call("add_mint", [mintUrl.text.trim(), mintRoute.currentIndex === 0 ? "tor" : "direct"], function (v) {
-                                    root.track(v, "Add mint", function (r) { root.notify("Added " + (r.name || r.mint), ""); mintUrl.text = "" })
+                                    root.track(v, "Add mint", function (r) { root.notify("Added " + (r.name || r.mint), ""); mintUrl.text = "" },
+                                               function (e) { root.notify("Mint not added", e, true) })
                                 })
                             }
                         }
@@ -935,6 +936,7 @@ Item {
                             RowLayout {
                                 Layout.fillWidth: true; spacing: Theme.spacing.small
                                 LogosText { textFormat: Text.PlainText; text: modelData.name || root.shortUrl(modelData.url); font.weight: Theme.typography.weightBold; Layout.fillWidth: true; elide: Text.ElideRight }
+                                LogosBadge { visible: !!modelData.elsewhere; text: "Phrase used elsewhere"; color: root.cWarn }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
                                 LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { root.track(v, "Couldn't remove it", null, function (e) { root.notify("Couldn't remove it", e, true) }) }) }
                             }
@@ -952,6 +954,32 @@ Item {
                                 color: root.cWarn; font.pixelSize: Theme.typography.secondaryText
                                 text: modelData.notice || ""
                             }
+                            // Restored coins the mint still holds as pending: counted once it says
+                            // they're unspent (INVARIANTS decision 11).
+                            LogosText {
+                                visible: (modelData.held || 0) > 0
+                                textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                text: "Restored, waiting for the mint: " + root.amountText(modelData.held || 0, (modelData.units || ["sat"])[0]) + ". The mint holds these coins as pending; they are added to the balance once it says they are free."
+                            }
+                            // Lightning payments the mint hasn't settled: they wait as long as it takes
+                            // (decision 7), never given up by the wallet.
+                            LogosText {
+                                readonly property var pays: (root.st.operations || []).filter(function (o) { return o.kind === "pay" && o.mint === modelData.url })
+                                visible: pays.length > 0
+                                textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                color: root.cSec; font.pixelSize: Theme.typography.secondaryText
+                                text: "Payment under way: " + pays.map(function (o) { return root.amountText(o.amount, o.unit) }).join(", ") + ". The wallet waits for the mint to settle it, however long that takes; the coins come back if it fails."
+                            }
+                            // The mint's keys for some coins here stop on a set date (NUT-02 final_expiry):
+                            // a warning only (decision 10).
+                            LogosText {
+                                readonly property real left: modelData.finalExpiry ? modelData.finalExpiry * 1000 - Date.now() : Infinity
+                                visible: left < 60 * 86400000
+                                textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
+                                color: root.cWarn; font.pixelSize: Theme.typography.secondaryText
+                                text: "This mint stops accepting some of your coins here on " + (modelData.finalExpiry ? new Date(modelData.finalExpiry * 1000).toLocaleDateString() : "") + ". Spend them or move them to another mint before then."
+                            }
                             // The way out of a mint whose phrase lookup keeps failing: move past what
                             // the phrase used there. Coins it finds are not taken in (a restore does).
                             RowLayout {
@@ -961,12 +989,12 @@ Item {
                                     text: "Skip ahead"; compact: true; enabled: !root.busy()
                                     onClicked: root.call("skip_ahead", [modelData.url], function (v) {
                                         root.track(v, "Skip ahead", function (r) {
-                                            root.notify(r.jumped ? "Skipped far ahead" : "Skipped ahead", r.jumped ? "This mint can't say which coins the phrase made there; coins from another device can't come back from it." : "New coins at this mint start past the ones the phrase made before.")
+                                            root.notify("Skipped ahead", "New coins at this mint start past the ones the phrase made before.")
                                         }, function (e) { root.notify("Couldn't skip ahead", e, true) })
                                     })
                                 }
                                 LogosText { textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true; color: root.cTert; font.pixelSize: Theme.typography.secondaryText
-                                            text: "New operations here start past what the recovery phrase used. Restore the phrase later to take in coins from another device." }
+                                            text: modelData.elsewhere ? "This recovery phrase is in use on another device at this mint. One device per phrase is supported. Skip ahead to go on using it here, or restore the phrase to take in the other device's coins." : "New operations here start past what the recovery phrase used. Restore the phrase later to take in coins from another device." }
                             }
                             Repeater {
                                 model: modelData.pending || []

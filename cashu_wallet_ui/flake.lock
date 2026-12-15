@@ -7,18 +7,18 @@
       },
       "locked": {
         "dir": "cashu_wallet_module",
-        "lastModified": 1797358144,
-        "narHash": "sha256-cpmJ+d0OCDlEB+sDjZXaCIbpF4pKXSyyK5MXgMVRxUs=",
+        "lastModified": 1797364591,
+        "narHash": "sha256-D+/Fcc+AFKg7EVAU7405dwo4tpbEO2vWIBR9ajrRhJE=",
         "owner": "vpavlin",
         "repo": "cashu-wallet-basecamp",
-        "rev": "e3c0ce3cac2f618a736810ddfe38d6f512ef8d8a",
+        "rev": "134debcb1d1c62a51b990e8a88a51c77aa07a1dc",
         "type": "github"
       },
       "original": {
         "dir": "cashu_wallet_module",
         "owner": "vpavlin",
         "repo": "cashu-wallet-basecamp",
-        "rev": "e3c0ce3cac2f618a736810ddfe38d6f512ef8d8a",
+        "rev": "134debcb1d1c62a51b990e8a88a51c77aa07a1dc",
         "type": "github"
       }
     },
