@@ -801,9 +801,13 @@ Item {
                     delegate: LogosNotice {
                         Layout.fillWidth: true; severity: LogosNotice.Warning
                         title: root.safe("Waiting: " + modelData.kind + " " + root.amountText(modelData.amount, modelData.unit) + " at " + root.mintName(modelData.mint))
-                        message: (modelData.error ? root.safe(modelData.error) + " · " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
+                        message: (modelData.error ? root.safe(modelData.error) + " · " : "") + (modelData.proven ? "The mint shows proof this invoice was paid but doesn't call the payment done. Its coins stay out of your balance while the wallet keeps checking; if it never finishes, you can finish it as paid without the change. " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
                         actions: [ LogosButton { text: "Check now"; compact: true; enabled: !root.busy()
-                                                 onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { r.state === "pending" ? root.notify("Still under way", "The wallet keeps checking.", "wait") : root.notify("Done", "") }, function (e) { root.notify("Still waiting", e, root.later(e) ? "wait" : true) }) }) } ]
+                                                 onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { r.state === "pending" ? root.notify("Still under way", "The wallet keeps checking.", "wait") : root.notify("Done", "") }, function (e) { root.notify("Still waiting", e, root.later(e) ? "wait" : true) }) }) },
+                                   // A payment the mint proved paid but never calls done: the user's
+                                   // way out, paid without its change.
+                                   LogosButton { text: "Finish as paid (give up change)"; compact: true; visible: !!modelData.proven; enabled: !root.busy()
+                                                 onClicked: root.call("finish_proven", [modelData.id], function (v) { root.track(v, "Finish as paid", function (r) { root.notify("Finished as paid", "The invoice was paid. Any change the mint still owes can be found later by restoring your recovery phrase.") }, function (e) { root.notify("Couldn't finish it", e, true) }) }) } ]
                     }
                 }
                 LogosText {
@@ -938,7 +942,7 @@ Item {
                                 LogosText { textFormat: Text.PlainText; text: modelData.name || root.shortUrl(modelData.url); font.weight: Theme.typography.weightBold; Layout.fillWidth: true; elide: Text.ElideRight }
                                 LogosBadge { visible: !!modelData.elsewhere; text: "Phrase used elsewhere"; color: root.cWarn }
                                 LogosBadge { text: modelData.route === "tor" ? "Tor" : "Direct"; color: modelData.route === "tor" ? root.cGood : root.cWarn }
-                                LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { root.track(v, "Couldn't remove it", null, function (e) { root.notify("Couldn't remove it", e, true) }) }) }
+                                LogosButton { text: "Remove"; compact: true; onClicked: root.call("remove_mint", [modelData.url, false], function (v) { root.track(v, "Couldn't remove it", function (r) { if (r && r.warning) root.notify("Mint removed", r.warning, true) }, function (e) { root.notify("Couldn't remove it", e, true) }) }) }
                             }
                             LogosText { textFormat: Text.PlainText; text: modelData.url; color: root.cTert; font.family: Theme.typography.mono; font.pixelSize: Theme.typography.secondaryText; elide: Text.ElideMiddle; Layout.fillWidth: true }
                             LogosText {
