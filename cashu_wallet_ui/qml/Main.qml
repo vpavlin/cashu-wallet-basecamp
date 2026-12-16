@@ -983,8 +983,8 @@ Item {
                             // The mint's keys for some coins here stop on a set date (NUT-02 final_expiry):
                             // a warning only (decision 10).
                             LogosText {
-                                readonly property real left: modelData.finalExpiry ? modelData.finalExpiry * 1000 - Date.now() : Infinity
-                                visible: left < 60 * 86400000
+                                readonly property real msLeft: modelData.finalExpiry ? modelData.finalExpiry * 1000 - Date.now() : Infinity
+                                visible: msLeft < 60 * 86400000
                                 textFormat: Text.PlainText; wrapMode: Text.Wrap; Layout.fillWidth: true
                                 color: root.cWarn; font.pixelSize: Theme.typography.secondaryText
                                 text: "This mint stops accepting some of your coins here on " + (modelData.finalExpiry ? new Date(modelData.finalExpiry * 1000).toLocaleDateString() : "") + ". Spend them or move them to another mint before then."

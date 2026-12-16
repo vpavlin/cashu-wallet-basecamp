@@ -236,8 +236,10 @@ expiry uses the clock).
     still sign the old payment's change on them) nor credits those coins (the payment is
     proven, F16); `make_outputs` never hands one out. Reserved counters count in the gap
     budget only while their keyset's mint is in the wallet (that is when they sit below new
-    coins there), and a counter leaves the record once a restore sees the mint signed it
-    (used up, so no longer at risk of reuse). Change the mint signs on them later is not
+    coins there), and a counter leaves the record when a restore that runs to the end saw the mint
+    signed it (used up, so no longer at risk of reuse). A restore interrupted after the
+    batch that saw it, then resumed past that batch, leaves the counter reserved: a stale
+    hold that only uses gap budget, never a reuse or a wrong credit (audit 2026-12-16, LOW). Change the mint signs on them later is not
     taken in by itself; a restore of the phrase finds it, as it is not reserved.
 
 ## 3a. Known limitations
