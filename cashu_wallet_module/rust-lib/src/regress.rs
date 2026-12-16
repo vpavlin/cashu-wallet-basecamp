@@ -26,6 +26,8 @@ struct MS {
     /// melt: the invoice's amount, the state answered, a preimage given after the melt call,
     /// whether the melt takes the coins, whether it was called
     melt_amount: u64,
+    /// The fee reserve a melt quote asks for (blank outputs for the change).
+    melt_reserve: u64,
     melt_state: String,
     melt_preimage: Option<String>,
     melt_take: bool,
@@ -142,7 +144,7 @@ impl Http for Mock {
                 }
                 okj(json!({ "signatures": sigs }))
             }
-            ("POST", "/v1/melt/quote/bolt11") => okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": 0, "state": "UNPAID", "expiry": null, "request": b["request"] })),
+            ("POST", "/v1/melt/quote/bolt11") => okj(json!({ "quote": "mq1", "amount": s.melt_amount, "fee_reserve": s.melt_reserve, "state": "UNPAID", "expiry": null, "request": b["request"] })),
             ("GET", "/v1/melt/quote/bolt11/mq1") if s.melt_quote_err.is_some() => {
                 let (d, c) = s.melt_quote_err.clone().unwrap();
                 bad(&d, c)
@@ -1797,7 +1799,7 @@ mod round5 {
             }
             let mut pay = s.ops[0].clone();
             pay.id = "pay".into();
-            pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None };
+            pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None, proven_at: None, by_hand: None };
             s.ops.push(pay);
             Ok(())
         })
@@ -2286,9 +2288,12 @@ fn a_proof_once_shown_is_kept() {
     assert!(e.contains("proof"), "{e}");
     assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "a proven payment was dropped");
     assert_eq!(bal(&w), before, "coins of a proven payment came back");
-    // The user's way out: paid, without change.
+    // The user's way out: paid, without change, once it has waited a while (0.2.9 audit, F4).
+    assert!(w.finish_proven(&op).is_err(), "offered right after the proof was seen");
+    age_proof(&w, &op);
     assert_eq!(w.finish_proven(&op).unwrap()["state"], "done");
-    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)));
+    // It stays, finished by hand, holding its blank outputs (0.2.9 audit, F2).
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op && matches!(&o.kind, OpKind::Melt { by_hand: Some(_), .. }))));
     assert_eq!(bal(&w), before);
 }
 
@@ -2328,7 +2333,7 @@ fn removing_a_mint_keeps_a_move_invoice_being_paid() {
         let mut pay = s.ops[0].clone();
         pay.id = "pay".into();
         pay.mint = "https://other.test".into();
-        pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None };
+        pay.kind = OpKind::Melt { invoice: "lnbc".into(), quote: "mq".into(), reserve: 0, inputs: vec![], pays: Some(inv.clone()), proof: None, proven_at: None, by_hand: None };
         s.ops.push(pay);
         Ok(())
     })
@@ -2467,4 +2472,220 @@ fn a_failed_save_comes_not_back() {
     })
     .is_err());
     assert!(!file.with_extension("tmp").exists(), "a failed save left its state to be adopted");
+}
+
+// ---- 0.2.9 audit (docs/INVARIANTS.md, 0.2.10) ----
+
+/// Makes a written-down proof old enough to be finished by hand.
+fn age_proof(w: &Wallet, op: &str) {
+    w.change(|s| {
+        if let Some(OpKind::Melt { proven_at, .. }) = s.ops.iter_mut().find(|o| o.id == op).map(|o| &mut o.kind) {
+            *proven_at = Some(1);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A payment the mint shows paid with a proof, then (after a crash or a purge) leaves unproven.
+fn proven_payment(w: &Wallet, m: &Arc<Mock>, inv: &str) -> String {
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_reserve = 7;
+        s.melt_state = "UNPAID".into();
+        s.melt_preimage = Some("00".repeat(32));
+        s.melt_take = false;
+        s.melted = false;
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", inv, 100, None).unwrap();
+    assert!(w.run(&op).is_err());
+    age_proof(w, &op);
+    op
+}
+
+fn blank_counters(w: &Wallet, op: &str) -> BTreeSet<u32> {
+    w.read(|s| s.ops.iter().find(|o| o.id == op).map(|o| o.outputs.iter().filter_map(|x| x.counter).collect()).unwrap_or_default())
+}
+
+/// F1: the proof of a PAID answer is written down before its change is fetched; a later answer
+/// without it (UNPAID, coins unspent) neither fails the payment nor returns its coins.
+#[test]
+fn a_paid_answers_proof_is_kept_when_the_change_fails() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_reserve = 7;
+        s.melt_state = "PAID".into();
+        s.melt_preimage = Some("00".repeat(32));
+        // The quote already shows PAID with its preimage when first looked at.
+        s.melted = true;
+        s.melt_take = true;
+        s.fail_restore = 1;
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1paidproof", 100, None).unwrap();
+    let before = bal(&w);
+    assert!(w.run(&op).is_err(), "the change fetch failed, so it waits");
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op && matches!(&o.kind, OpKind::Melt { proof: Some(_), .. }))), "the PAID answer's proof wasn't written down");
+    // The mint now hides the proof, calls it UNPAID and lets go of the coins.
+    let ys = melt_ys(&w, &op);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_state = "UNPAID".into();
+        s.melt_preimage = None;
+        s.melt_take = false;
+        for y in &ys {
+            s.spent.remove(y);
+        }
+    }
+    let _ = w.run(&op);
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "a proven payment was dropped");
+    assert_eq!(bal(&w), before, "coins of a proven payment came back");
+}
+
+/// F2: a payment finished by hand keeps its blank outputs' counters held: a restore of the same
+/// phrase doesn't free them, and new outputs never reuse them.
+#[test]
+fn a_hand_finished_payments_counters_stay_held_through_a_restore() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    let op = proven_payment(&w, &m, "lnbcrt100n1handrestore");
+    let blanks = blank_counters(&w, &op);
+    assert!(!blanks.is_empty());
+    assert_eq!(w.finish_proven(&op).unwrap()["state"], "done");
+    w.restore_from_phrase(&words(&w), &[URL.into()], true).unwrap();
+    let k = m.id.to_string();
+    let spare: BTreeSet<u32> = w.read(|s| s.spare.get(&k).cloned().unwrap_or_default());
+    assert!(spare.is_disjoint(&blanks), "a restore freed a hand-finished payment's counters: {spare:?} vs {blanks:?}");
+    let before = counter(&w, &m);
+    assert!(before > *blanks.iter().max().unwrap(), "the counter stepped back over held outputs");
+    mint(&w, &m, 1);
+    let used: BTreeSet<u32> = (before..counter(&w, &m)).collect();
+    assert!(used.is_disjoint(&blanks));
+    assert!(w.read(|s| s.ops.iter().any(|o| o.id == op)), "the restore dropped the hand-finished payment");
+}
+
+/// F3: hand-finished payments count in the gap budget: enough of them fill it, and new outputs
+/// are refused (with why) rather than leaving a gap a restore can't see past.
+#[test]
+fn hand_finished_payments_fill_the_budget_not_a_gap() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    let k = m.id.to_string();
+    let mut refused = None;
+    for i in 0..200 {
+        m.s.lock().unwrap().auto_pay = true;
+        let r = w.prepare_mint(URL, "bolt11", "sat", 64, USER).and_then(|(op, _)| w.run(&op));
+        if let Err(e) = r {
+            refused = Some(e);
+            break;
+        }
+        {
+            let mut s = m.s.lock().unwrap();
+            s.melt_amount = 10;
+        s.melt_reserve = 7;
+            s.melt_state = "UNPAID".into();
+            s.melt_preimage = Some("00".repeat(32));
+            s.melt_take = false;
+            s.melted = false;
+        }
+        match w.prepare_melt(URL, "sat", &format!("lnbcrt100n1budget{i}"), 100, None) {
+            Ok((op, _)) => {
+                assert!(w.run(&op).is_err());
+                age_proof(&w, &op);
+                w.finish_proven(&op).unwrap();
+            }
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+        assert!(w.read(|s| Wallet::unsettled(s, &k)) <= MAX_UNSETTLED);
+    }
+    let e = refused.expect("the budget never filled");
+    assert!(e.contains("busy") && e.contains("by hand"), "{e}");
+    assert!(w.read(|s| Wallet::unsettled(s, &k)) <= MAX_UNSETTLED);
+}
+
+/// F2: change the mint signs after a payment was finished by hand is taken in by the normal
+/// run; the mint isn't marked "phrase used elsewhere" and the payment isn't counted twice.
+#[test]
+fn change_after_a_hand_finish_is_taken_in() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    let op = proven_payment(&w, &m, "lnbcrt100n1latechange");
+    let before = bal(&w);
+    w.finish_proven(&op).unwrap();
+    let paid_entries = w.read(|s| s.history.iter().filter(|h| h.kind == "paid").count());
+    // The mint finally finishes it: takes the coins and signs change on the first blank outputs.
+    let outs = w.read(|s| s.ops.iter().find(|o| o.id == op).unwrap().outputs.clone());
+    let ys = melt_ys(&w, &op);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_state = "PAID".into();
+        for y in &ys {
+            s.spent.insert(y.clone());
+        }
+        let first: Vec<BlindedMessage> = Wallet::blinded(&outs[..2]).unwrap();
+        m.sign(&mut s, &first).unwrap();
+    }
+    w.run(&op).unwrap();
+    assert!(w.read(|s| !s.ops.iter().any(|o| o.id == op)), "the payment wasn't ended by its change");
+    assert_eq!(bal(&w), before + 2, "the change wasn't taken in");
+    assert!(w.read(|s| !s.mints[URL].elsewhere), "late change read as another device's");
+    assert_eq!(w.read(|s| s.history.iter().filter(|h| h.kind == "paid").count()), paid_entries, "paid counted twice");
+}
+
+/// F4: a proven payment isn't offered for finishing by hand until it has waited.
+#[test]
+fn a_fresh_proof_is_not_offered_for_finishing_by_hand() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    {
+        let mut s = m.s.lock().unwrap();
+        s.melt_amount = 10;
+        s.melt_reserve = 7;
+        s.melt_state = "UNPAID".into();
+        s.melt_preimage = Some("00".repeat(32));
+        s.melt_take = false;
+    }
+    let (op, _) = w.prepare_melt(URL, "sat", "lnbcrt100n1fresh", 100, None).unwrap();
+    assert!(w.run(&op).is_err());
+    let shown = |w: &Wallet| w.overview()["operations"].as_array().unwrap().iter().find(|o| o["id"] == op.as_str()).unwrap()["canFinish"].clone();
+    assert_eq!(shown(&w), false);
+    assert!(w.finish_proven(&op).is_err());
+    age_proof(&w, &op);
+    assert_eq!(shown(&w), true);
+}
+
+/// F5: a temp file left by a save that never got renamed is never adopted on open.
+#[test]
+fn a_leftover_temp_file_is_never_adopted() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let file = d.path().join("w.json");
+    {
+        let w = wallet(&d, "w.json", &m);
+        mint(&w, &m, 64);
+        let mut st = w.read(|s| s.clone());
+        st.history.clear();
+        if let Some(e) = st.mints.get_mut(URL) {
+            e.proofs.clear();
+        }
+        std::fs::write(file.with_extension("tmp"), serde_json::to_vec(&st).unwrap()).unwrap();
+    }
+    let w = Wallet::open(file.clone(), m.clone(), m.clone(), Arc::new(|_: &str| {})).unwrap();
+    assert_eq!(bal(&w), 64, "an unreported change came back from a temp file");
+    assert!(!file.with_extension("tmp").exists());
 }

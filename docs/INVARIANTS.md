@@ -93,11 +93,17 @@ cashu-ts, and published audits and incidents. Ids like C1, A3 and F6 refer to it
     the state, so PENDING with a proof and every coin spent is finished too (0.2.8 audit, #5).
     Only a non-empty preimage string or a non-empty `payment_proof` (string or object) counts;
     `false`, `0`, `""`, `[]` do not (#6).
-    **The proof is sticky** (0.2.8 audit, #1): it is written to the operation (`Melt.proof`)
-    the first time it is seen, before the wallet waits. From then on the payment is never made
-    again nor failed, whatever a later answer says or leaves out. Its only ends are "paid"
-    (the coins spent) or the user's **Finish as paid** (`finish_proven`): paid without the
-    change, the coins kept out of the balance, a move's invoice marked paid.
+    **The proof is sticky** (0.2.8 audit, #1; 0.2.9 audit, F1): every answer's proof is
+    written to the operation (`Melt.proof`, with `proven_at`) by `keep_proof` before anything
+    acts on that answer — a PAID answer whose change can't be fetched yet included. From then
+    on the payment is never made again nor failed, whatever a later answer says or leaves out.
+    It ends only when it is paid (the coins spent, its change taken in). The user's **Finish as
+    paid** (`finish_proven`, offered only after `HAND_FINISH_AFTER_MS` = 10 min since the
+    proof, 0.2.9 audit F4) counts it as paid without waiting for the change: a move's invoice
+    is marked paid, the history says paid. The payment itself stays (`Melt.by_hand`), keeping
+    its coins out of the balance and out of any restore, and its blank outputs' counters held
+    and counted in the gap budget (0.2.9 audit, F2/F3); change the mint signs later is taken
+    in by the normal run, which then ends it.
     Refusals that say the payment is under way ("Quote is pending" 20005, "Token is pending"
     11005, or such words) never lead to the coins coming back (#3).
 16. **Quotes** (Q1–Q4): a paid quote is always minted, whatever its expiry. The wallet drops an
@@ -209,11 +215,18 @@ expiry uses the clock).
 16. **No invoice is dropped on a transport error** (0.2.7 audit), even when the user forces a
     mint out.
 17. **A proven payment the mint never finishes has a way out** (0.2.8 audit, deviation (a)):
-    it waits, and the UI offers "Finish as paid (give up change)". Waiting forever with coins
-    out of the balance and the mint unremovable was the alternative.
-18. **A failed save leaves nothing to adopt** (0.2.8 audit, #8): a failed rename deletes the
-    temporary file; once renamed, the new state counts as written even if syncing the
-    directory fails (logged), so open never brings back a change reported as failed.
+    it waits, and after 10 min the UI offers "Finish as paid (give up change)", asked twice.
+    Waiting forever with coins out of the balance and the mint unremovable was the
+    alternative. A payment finished by hand doesn't keep its mint from being removed.
+    **It is not deleted** (0.2.9 audit, F2/F3): forgetting it would free its blank outputs'
+    counters for a restore to hand out again while the mint may still sign change on them
+    (counter reuse), or leave them outside the gap budget. Kept, they stay held and counted;
+    enough payments finished by hand fill the budget, and new outputs at that mint are then
+    refused with that reason, never a gap a restore can't see past.
+18. **A save counts only once renamed** (0.2.8 audit, #8; 0.2.9 audit, F5): `open` deletes any
+    leftover temporary file, never adopts it. A save that didn't reach its rename was never
+    reported done, so nothing acted on it. Once renamed, the new state counts as written even
+    if syncing the directory fails (logged).
 19. **No operation for a mint removed meanwhile** (0.2.8 audit, #7): `add_op_with` checks the
     mint inside the state change.
 
@@ -229,13 +242,11 @@ expiry uses the clock).
 - A mint that shows a preimage and keeps the coins unspent forever leaves the payment waiting
   (guarantee 15) until the user finishes it as paid. The coins stay out of the balance; the UI
   shows the reason and the button.
-- **Finish as paid gives up the change.** The payment's blank outputs' counters are retired:
-  not reused, and not checked later as "lost" (change the mint signs on them later would read
-  as another device's outputs). Change signed on them later is not taken by the wallet; a
-  restore from the phrase finds it. These few counters (at most one per bit of the leftover)
-  are not counted in the gap budget. Likewise the payment's coins: if the mint let go of them
-  (its books are wrong), the wallet doesn't take them back, but a later restore from the
-  phrase finds them as unspent and takes them in.
+- **Payments finished by hand use up the gap budget until the mint signs their change.** If
+  the mint never does, their blank outputs stay held for good (a few per payment, one per bit
+  of the fee reserve): after about 30 of them at one mint, new outputs there are refused (with
+  that reason) until the mint is removed. Coins such a payment holds that the mint let go of
+  are not taken back.
 - **Forcing out a mint with an invoice without an expiry** (an on-chain address, an offer)
   drops it a day after it was asked for, if the mint says nothing was paid. Anything paid to
   it afterwards is lost; the removal says so.
@@ -250,7 +261,7 @@ local nutshell and CDK mints.
 |---|---|---|---|
 | 1 | No counter reuse (C1, C4) | `make_outputs` (reserve in the op's state change), `save` (fsync + rename), `verified_unsigned`, `give_back`, `abandon` | `tests::outputs_come_from_the_seed_and_never_reuse_a_counter`, `regress::counters_come_back_only_when_the_mint_says_unsigned`, `regress::a_refused_operation_reserves_no_counters`, fuzz C1 (mint-side: an output signed for one request, sent in another) |
 | 2 | Counters monotone; restore = max (C2, R4) | `restore_mint` (`kp.signed_to.max(floor)`, `compact_with(…, false)`), `compact`, `skip_ahead` | `regress::after_a_restore_new_coins_never_reuse_the_phrases_counters`, `regress::a_lookup_does_not_rewind_below_an_operation_under_way`, `regress::a_restore_never_steps_the_counter_back`, fuzz C1 |
-| 3 | Gap < 190 (C6) | `MAX_UNSETTLED`, `SPEC_GAP`, const asserts, `unsettled` | `regress::counters_at_stake_are_capped_below_the_restore_gap`, `regress::concurrent_refusals_leave_no_gap_a_restore_cannot_cross`, `regress::failed_sends_leave_no_gap_a_restore_cannot_cross`, `regress::split_and_gap_fit_together`, fuzz R1 (pool rebuild capped in `restore_mint`) |
+| 3 | Gap < 190 (C6) | `MAX_UNSETTLED`, `SPEC_GAP`, const asserts, `unsettled` (payments finished by hand included) | `regress::hand_finished_payments_fill_the_budget_not_a_gap`, `regress::a_hand_finished_payments_counters_stay_held_through_a_restore`, `regress::counters_at_stake_are_capped_below_the_restore_gap`, `regress::concurrent_refusals_leave_no_gap_a_restore_cannot_cross`, `regress::failed_sends_leave_no_gap_a_restore_cannot_cross`, `regress::split_and_gap_fit_together`, fuzz R1 (pool rebuild capped in `restore_mint`) |
 | 5 | K7 derivation collisions | `derivation_of`, `no_collision` (in `add_mint_as`, `refresh_keysets`, `restore_mint`), `State.derivations` + `remember_keysets` (append-only history), `overlap` | `regress::a_keyset_with_a_colliding_derivation_is_refused`, `regress::a_collision_with_a_removed_mints_keyset_is_refused`, `regress::the_same_keysets_under_another_url_are_refused`, fuzz (copycat and residue-colliding mints never added) |
 | 6 | A coin held once (A1) | `add_coins`, `all_secrets` | `regress::coins_are_credited_once`, `regress::p6e_resume_credits_once`, `tests::an_operation_finished_twice_credits_once`, fuzz A2 |
 | 7 | Signature/DLEQ checked before credit (A3) | `unblind`, `unblind_change`, `receive` (DLEQ on received coins), `missing_nuts` (NUT-12) | `regress::a_token_with_a_bad_dleq_is_refused`, `regress::a_forged_token_is_swapped_once_and_dropped`, fuzz A3 (hostile answers: forged C, stripped DLEQ, extra signatures, wrong keys) |
@@ -261,7 +272,7 @@ local nutshell and CDK mints.
 | 12 | Restore safe on a live wallet (R5) | `restore_mint` under the mint lock, `Restoring` guard | `regress::one_restore_at_a_time_and_no_coins_made_meanwhile`, `regress::a_rescan_does_not_credit_a_token_still_out`, `regress::a_settled_token_is_not_restored_and_is_forgotten_once_redeemed` |
 | 13 | Recovery ladder (L3) | `run_swap_at`, `run_mint`, `run_melt`, `restore_op`, `verify_lost` | `regress::a_lost_swap_answer_and_a_failed_lookup_keep_the_operation`, `regress::a_paid_top_up_is_rekeyed_when_the_mint_cant_be_asked`, live `melt_live`, fuzz (lost answers + crashes) |
 | 14 | Everything ends or waits visibly (L2) | `run`, `retryable`, `stuck`, overview `elsewhere`/`operations` | fuzz L (end of every sequence: only unpaid invoices or "phrase used elsewhere" mints may hold operations) |
-| 15 | Melt PENDING waits (L5); proof of payment wins (F16), sticky; user's way out | `run_melt`, `proven`, `melt_proven` (writes `Melt.proof`), `melt_failed` (refuses a proven payment), `finish_proven`, `payment_proven` / `proof_of` (`mint.rs`) | `tests::a_failed_payment_whose_coins_were_all_spent_is_paid`, `regress::a_melt_with_a_preimage_is_never_failed`, `regress::a_proof_once_shown_is_kept`, `regress::only_a_proven_payment_can_be_finished_by_hand`, `regress::a_pending_payment_with_a_proof_and_spent_coins_is_done`, `regress::only_a_real_proof_counts`, fuzz (PENDING across steps; F16: no coin of a proven payment back in the balance, no proven move invoice dropped; proofs hidden after the wallet saw them; finish by hand) |
+| 15 | Melt PENDING waits (L5); proof of payment wins (F16), sticky; user's way out | `run_melt`, `keep_proof` (writes `Melt.proof` on every answer), `proven`, `melt_proven`, `melt_failed` (refuses a proven payment), `finish_proven` + `hand_finishable` (keeps the payment, `by_hand`), `finish_melt` (late change of a hand-finished payment), `payment_proven` / `proof_of` (`mint.rs`) | `tests::a_failed_payment_whose_coins_were_all_spent_is_paid`, `regress::a_melt_with_a_preimage_is_never_failed`, `regress::a_proof_once_shown_is_kept`, `regress::a_paid_answers_proof_is_kept_when_the_change_fails`, `regress::only_a_proven_payment_can_be_finished_by_hand`, `regress::a_fresh_proof_is_not_offered_for_finishing_by_hand`, `regress::change_after_a_hand_finish_is_taken_in`, `regress::a_pending_payment_with_a_proof_and_spent_coins_is_done`, `regress::only_a_real_proof_counts`, fuzz (PENDING across steps; F16: no coin of a proven payment back in the balance, no proven move invoice dropped; proofs hidden after the wallet saw them, sometimes with the coins let go of; finish by hand, then restores and late change) |
 | 16 | Quotes (Q1–Q4) | `expire_quotes`, `remove_mint`, `quote_unpaid` / `quote_nothing_paid` (`amount_paid`), `USER_MINT_METHODS` (`glue.rs`) | `regress::a_quote_with_something_paid_is_never_unpaid`, `regress::a_live_unpaid_invoice_keeps_its_mint_even_forced`, `regress::a_mint_with_a_paid_top_up_is_not_removed`, `regress::open_quotes_are_bounded_and_expire`, `regress::quotes_without_expiry_are_never_over`, `regress::a_move_invoice_being_paid_is_not_expired`, `regress::removing_a_mint_keeps_a_move_invoice_being_paid`, `regress::a_forced_removal_counts_from_the_quote`, `tests::an_unpaid_move_is_dropped_after_a_day_unless_a_payment_runs` |
 | 17 | NUT-07/09/12 required | `REQUIRED_NUTS`, `missing_nuts`, `add_mint_as` | `regress::a_mint_without_restore_is_refused`, fuzz (no-NUT-09 mint never added) |
 | 18 | Active keysets only (K1, K3) | `active_keyset`, `refresh_keysets`, `outputs_refused`, `mint.rs keys()` (`verify_id`) | `regress::a_rotation_doesnt_drop_a_token`, `regress::coins_are_made_on_the_new_keyset_after_a_rotation`, `regress::a_paid_top_up_mints_past_a_rotation`, fuzz (rotation) |
@@ -269,7 +280,7 @@ local nutshell and CDK mints.
 | 4/dec. 4 | Second device detected, mint marked | `mark_elsewhere`, `park`, `make_outputs` (refuses at an `elsewhere` mint), `skip_ahead` | `regress::outputs_the_mint_already_signed_mark_the_mint_until_skip_ahead`, `regress::a_good_token_is_never_dropped_for_signed_outputs`, `regress::skip_ahead_goes_past_another_devices_coins`, fuzz C4 (no false "used elsewhere" with one device) |
 | 20 | App isolation (I1–I4) | `grants.rs`, `spend`, `settle`, `reclaim`, `app_view`, `refused_lately` | `regress::an_apps_receive_makes_few_outputs`, `regress::an_apps_tokens_under_way_count_against_its_refusals`, `regress::an_app_with_no_grant_cannot_hide_later_coins_from_restore`, fuzz (forged and spent app tokens, forged change) |
 | 21 | Phrase secrecy (S1) | `seed.rs`, `backup_phrase` | `regress::reasons_lose_bidi_and_secrets_stay_out_of_debug` |
-| 22 | Crash-safe saves (CW-2, decision 18) | `save` (tmp removed on a failed rename), `open` (adopts a complete tmp) | `regress::a_failed_save_comes_not_back`, fuzz (crashes) |
+| 22 | Crash-safe saves (CW-2, decision 18) | `save` (tmp removed on a failed rename), `open` (deletes a leftover tmp, never adopts it) | `regress::a_failed_save_comes_not_back`, `regress::a_leftover_temp_file_is_never_adopted`, `tests::an_interrupted_save_is_dropped_and_modes_are_tightened`, fuzz (crashes) |
 | 23 | No orphan operations (decision 19) | `add_op_with`, `prepare_melt` | `regress::no_operation_for_a_mint_removed_meanwhile` |
 
 ## 5. The fuzzer
@@ -305,8 +316,8 @@ At the end of every sequence, with the faults off and the mint settling its paym
 - **F16**: no invoice a proven payment paid is dropped unissued;
 - **R**: no restored coins are left held;
 - **R1**: a fresh device restoring the phrase finds every coin held;
-- **A1**: every unspent coin of the phrase is held by the wallet or is out in a token (or is
-  change of a payment the user finished by hand: a known limitation, §3a).
+- **A1**: every unspent coin of the phrase is held by the wallet or is out in a token (change
+  signed on a hand-finished payment's blank outputs counts as held: that payment takes it in).
 
 With a second device or a wallet file put back from an old copy (decision 4: detected, not
 supported), R1 and A1 are checked in a weaker form that still holds: R1 for coins the mint

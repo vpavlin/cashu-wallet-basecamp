@@ -214,6 +214,15 @@ pub enum OpKind {
         /// when a later answer leaves the proof out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Value>,
+        /// When the proof was first written down (ms). The user may finish a proven payment by
+        /// hand only once it has waited `HAND_FINISH_AFTER_MS` since (0.2.9 audit, F4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proven_at: Option<u64>,
+        /// Finished as paid by the user (ms), without its change (`finish_proven`). The payment
+        /// stays: its blank outputs keep their counters held and counted (0.2.9 audit, F2/F3),
+        /// and change the mint signs later is still taken in by the normal run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_hand: Option<u64>,
     },
 }
 
@@ -745,6 +754,9 @@ pub const QUOTE_MIN_LIFE_S: u64 = 3600;
 /// minimum lifetime and grace.
 /// How long a quote without an expiry is kept before the user may force its mint out.
 const FORCED_QUOTE_LIFE_S: u64 = 24 * 3600;
+/// How long a proven payment waits for the mint before the user may finish it by hand
+/// (0.2.9 audit, F4): the wallet looks at payments every two minutes.
+pub const HAND_FINISH_AFTER_MS: u64 = 10 * 60 * 1000;
 
 fn quote_over(expiry: Option<u64>, due: Option<u64>, now_s: u64) -> bool {
     let Some(x) = expiry else { return false };
@@ -804,20 +816,18 @@ impl Wallet {
     pub fn open(file: PathBuf, tor: Arc<dyn Http>, direct: Arc<dyn Http>, notify: Notify) -> Result<Wallet, String> {
         let shown = |e: &dyn std::fmt::Display| format!("wallet file {}: {e}", file.display());
         private_modes(&file).map_err(|e| shown(&e))?;
-        // A save that wrote its whole new state but crashed before (or while) renaming it into
-        // place: that state was written before any mint call it led to, so it wins (CW-2). A
-        // torn one doesn't parse and is ignored.
+        // A temp file left behind is a save that never got renamed into place, so its change was
+        // never reported done and no mint call it would lead to was made: it is thrown away,
+        // never adopted (0.2.9 audit, F5). A change counts only once renamed (CW-2).
         let tmp = file.with_extension("tmp");
-        let newer = std::fs::read(&tmp).ok().and_then(|b| serde_json::from_slice::<State>(&b).ok());
-        let s = match (newer, std::fs::read(&file)) {
-            (Some(n), _) => {
-                std::fs::rename(&tmp, &file).and_then(|_| sync_dir(&file)).map_err(|e| shown(&e))?;
-                eprintln!("[cashu] recovered the wallet state of an interrupted save");
-                n
-            }
-            (None, Ok(b)) => serde_json::from_slice(&b).map_err(|e| shown(&e))?,
-            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => State { version: 1, ..Default::default() },
-            (None, Err(e)) => return Err(shown(&e)),
+        if tmp.exists() {
+            std::fs::remove_file(&tmp).map_err(|e| shown(&e))?;
+            eprintln!("[cashu] dropped the temp file of a save that never finished");
+        }
+        let s = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| shown(&e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State { version: 1, ..Default::default() },
+            Err(e) => return Err(shown(&e)),
         };
         let mut s = s;
         // K7 history from the keysets a wallet of an older version already holds.
@@ -1102,6 +1112,8 @@ impl Wallet {
                 .iter()
                 .filter(|o| o.mint == url)
                 .filter(|o| match &o.kind {
+                    // A payment finished by hand only waits for change the user gave up.
+                    OpKind::Melt { by_hand: Some(_), .. } => false,
                     OpKind::Swap { .. } | OpKind::Melt { .. } => true,
                     OpKind::Mint { quote, paid, .. } => *paid || !o.outputs.is_empty() || (quote.is_some() && !unpaid.contains(&o.id)) || paying.contains(&o.id),
                 })
@@ -1286,6 +1298,12 @@ impl Wallet {
                 let why = Self::mint_of_keyset(s, &k).and_then(|e| e.notice.clone()).unwrap_or_else(|| "it hasn't been asked yet".into());
                 let hint = if why.contains("Skip ahead") { "" } else { ". If this stays, use Skip ahead on the mint in the wallet's Mints list" };
                 return Err(format!("{BUSY_COUNTERS} ({lost} earlier outputs wait for the mint to say whether it signed them: {why}){hint}"));
+            }
+            // Payments finished by hand keep their blank outputs held until the mint signs
+            // their change (0.2.9 audit, F3): said, so a full budget isn't a mystery.
+            let by_hand = s.ops.iter().filter(|o| matches!(&o.kind, OpKind::Melt { by_hand: Some(_), .. }) && o.outputs.iter().any(|x| x.keyset == k)).count();
+            if by_hand > 0 {
+                return Err(format!("{BUSY_COUNTERS} ({by_hand} payment(s) finished as paid by hand still hold outputs for change the mint hasn't signed)"));
             }
             return Err(BUSY_COUNTERS.into());
         }
@@ -2541,7 +2559,7 @@ impl Wallet {
             unit: unit.into(),
             amount,
             outputs: vec![],
-            kind: OpKind::Melt { invoice: inv.clone(), quote, reserve, inputs: coins.clone(), pays, proof: None },
+            kind: OpKind::Melt { invoice: inv.clone(), quote, reserve, inputs: coins.clone(), pays, proof: None, proven_at: None, by_hand: None },
             app: USER.into(),
             grant: None,
             created_at: now_ms(),
@@ -2592,6 +2610,7 @@ impl Wallet {
         // nor failed, whatever the mint says now.
         if self.proven(&op.id) {
             let now = c.melt_quote_state(quote).unwrap_or(Value::Null);
+            self.keep_proof(&op.id, &now)?;
             if state(&now) == "PAID" {
                 return self.finish_melt(op, &c, &now);
             }
@@ -2605,6 +2624,9 @@ impl Wallet {
             Err(err) if refused(&err) && !pending_refusal(&err) => return self.melt_quote_gone(op, &c, err),
             Err(err) => return Err(err),
         };
+        // Every answer's proof is written down before anything acts on it (0.2.9 audit, F1): a
+        // PAID answer whose change can't be fetched yet leaves the proof behind as well.
+        self.keep_proof(&op.id, &now)?;
         // A proof of payment comes first, whatever the state (F16; 0.2.8 audit, #5): never paid
         // again, never failed.
         let r = match state(&now).as_str() {
@@ -2612,8 +2634,11 @@ impl Wallet {
             _ if payment_proven(&now) => return self.melt_proven(op, &c, &now),
             "PENDING" => return Ok(json!({ "state": "pending" })),
             _ => match c.melt(quote, inputs, Self::blinded(&op.outputs)?) {
-                Ok(v) => v,
-                Err(err) => match c.melt_quote_state(quote) {
+                Ok(v) => {
+                    self.keep_proof(&op.id, &v)?;
+                    v
+                }
+                Err(err) => match c.melt_quote_state(quote).and_then(|v| self.keep_proof(&op.id, &v).map(|_| v)) {
                     Ok(v) if state(&v) == "PAID" => v,
                     Ok(v) if payment_proven(&v) => return self.melt_proven(op, &c, &v),
                     Ok(v) if state(&v) == "PENDING" => return Ok(json!({ "state": "pending" })),
@@ -2637,6 +2662,26 @@ impl Wallet {
         }
     }
 
+    /// Writes down the proof of payment an answer shows, the first time one is seen (F16; 0.2.8
+    /// audit #1, 0.2.9 audit F1). Called on every answer before anything acts on it.
+    fn keep_proof(&self, op_id: &str, r: &Value) -> Result<(), String> {
+        let Some(p) = proof_of(r) else { return Ok(()) };
+        if self.proven(op_id) {
+            return Ok(());
+        }
+        let id = op_id.to_string();
+        let at = now_ms();
+        self.change(move |s| {
+            if let Some(OpKind::Melt { proof, proven_at, .. }) = s.ops.iter_mut().find(|o| o.id == id).map(|o| &mut o.kind) {
+                if proof.is_none() {
+                    *proof = Some(p);
+                    *proven_at = Some(at);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Whether a payment's proof was ever written down.
     fn proven(&self, op_id: &str) -> bool {
         self.read(|s| s.ops.iter().any(|o| o.id == op_id && matches!(&o.kind, OpKind::Melt { proof: Some(_), .. })))
@@ -2651,17 +2696,7 @@ impl Wallet {
     /// paid without the change (`finish_proven`).
     fn melt_proven(&self, op: &Op, c: &MintClient, r: &Value) -> Result<Value, String> {
         let OpKind::Melt { inputs, .. } = &op.kind else { unreachable!() };
-        if let Some(p) = proof_of(r) {
-            let id = op.id.clone();
-            self.change(move |s| {
-                if let Some(OpKind::Melt { proof, .. }) = s.ops.iter_mut().find(|o| o.id == id).map(|o| &mut o.kind) {
-                    if proof.is_none() {
-                        *proof = Some(p);
-                    }
-                }
-                Ok(())
-            })?;
-        }
+        self.keep_proof(&op.id, r)?;
         let ys: Vec<PublicKey> = inputs.iter().filter_map(|p| p.y().ok()).collect();
         let held = "the mint shows a proof that the invoice was paid but doesn't call the payment done; the coins stay with it, looked at again later (or finish it as paid, giving up its change)";
         let states = c.check_state(ys).map_err(|_| held.to_string())?;
@@ -2678,33 +2713,55 @@ impl Wallet {
         Err(held.into())
     }
 
+    /// Whether the user may finish a proven payment by hand: only once it has waited
+    /// `HAND_FINISH_AFTER_MS` since the proof was first seen, so a paid payment whose change is
+    /// only a retry away isn't given up by a click (0.2.9 audit, F4). A proof written down by an
+    /// older version (no time) counts as old enough.
+    fn hand_finishable(kind: &OpKind, now: u64) -> bool {
+        matches!(kind, OpKind::Melt { proof: Some(_), by_hand: None, proven_at, .. } if proven_at.map_or(true, |t| now.saturating_sub(t) >= HAND_FINISH_AFTER_MS))
+    }
+
     /// The user's way out of a proven payment the mint never calls done (deviation (a) of the
-    /// 0.2.8 audit): it is finished as paid without its change. Its coins stay out of the
-    /// wallet, its blank outputs' counters are retired (never used again), and a move's
-    /// invoice at the other mint is marked paid, so the wallet keeps asking for those coins.
+    /// 0.2.8 audit): it counts as paid without waiting for its change. A move's invoice at the
+    /// other mint is marked paid, so the wallet asks for those coins now. The payment itself
+    /// stays (0.2.9 audit, F2/F3): its coins stay out of the wallet and out of any restore, its
+    /// blank outputs keep their counters held (never reused, counted in the gap budget), and
+    /// change the mint signs on them later is taken in by the normal run, which then ends it.
     pub fn finish_proven(&self, op_id: &str) -> Result<Value, String> {
         let mint = self.read(|s| s.ops.iter().find(|o| o.id == op_id).map(|o| o.mint.clone())).ok_or("no such operation")?;
         let lock = self.mint_lock(&mint);
         let g = lock.lock().unwrap();
         let id = op_id.to_string();
+        let now = now_ms();
         let pays = self.change(move |s| {
-            let op = s.ops.iter().find(|o| o.id == id).cloned().ok_or(ALREADY_DONE)?;
-            let OpKind::Melt { proof: Some(_), inputs, pays, invoice, .. } = &op.kind else {
-                return Err("only a payment the mint showed a proof for can be finished as paid".into());
-            };
-            s.ops.retain(|o| o.id != id);
-            if let Some(OpKind::Mint { paid, .. }) = pays.as_ref().and_then(|m| s.ops.iter_mut().find(|o| &o.id == m)).map(|o| &mut o.kind) {
+            let i = s.ops.iter().position(|o| o.id == id).ok_or(ALREADY_DONE)?;
+            let op = &mut s.ops[i];
+            match &op.kind {
+                OpKind::Melt { proof: None, .. } | OpKind::Mint { .. } | OpKind::Swap { .. } => {
+                    return Err("only a payment the mint showed a proof for can be finished as paid".into());
+                }
+                OpKind::Melt { by_hand: Some(_), .. } => return Err("this payment was already finished as paid".into()),
+                k if !Self::hand_finishable(k, now) => {
+                    return Err("the mint showed its proof only a moment ago and the wallet is still asking for the change; try again in a few minutes".into());
+                }
+                _ => {}
+            }
+            let OpKind::Melt { inputs, pays, invoice, by_hand, .. } = &mut op.kind else { unreachable!() };
+            *by_hand = Some(now);
+            // The move's invoice is settled here, once: the payment no longer pays it.
+            let pays = pays.take();
+            let (spent, invoice) = (sum(inputs), invoice.clone());
+            op.error = None;
+            let (m, unit, app) = (op.mint.clone(), op.unit.clone(), op.app.clone());
+            if let Some(OpKind::Mint { paid, .. }) = pays.as_ref().and_then(|t| s.ops.iter_mut().find(|o| &o.id == t)).map(|o| &mut o.kind) {
                 *paid = true;
             }
-            s.paid_invoices.push_back(invoice_hash(invoice));
+            s.paid_invoices.push_back(invoice_hash(&invoice));
             while s.paid_invoices.len() > 500 {
                 s.paid_invoices.pop_front();
             }
-            // Its blank outputs' counters are retired, neither free nor "lost": the mint may still
-            // sign change on them, which would read as another device's outputs (INVARIANTS,
-            // known limitations: such change isn't taken).
-            Self::history(s, "paid", &op.mint, &op.unit, sum(inputs), &op.app);
-            Ok(pays.clone())
+            Self::history(s, "paid", &m, &unit, spent, &app);
+            Ok(pays)
         })?;
         drop(g);
         let mut v = json!({ "state": "done" });
@@ -2863,15 +2920,18 @@ impl Wallet {
         let cost = sum(inputs).saturating_sub(back);
         let op2 = op.clone();
         let paid_op = pays.clone();
-        self.change(move |s| {
+        let by_hand = self.change(move |s| {
             if !s.ops.iter().any(|o| o.id == op2.id) {
                 return Err(ALREADY_DONE.into());
             }
+            // Finished by hand before: already counted as paid, its move's invoice settled then
+            // (0.2.9 audit, F2); only the change comes in now.
+            let by_hand = s.ops.iter().any(|o| o.id == op2.id && matches!(&o.kind, OpKind::Melt { by_hand: Some(_), .. }));
             s.ops.retain(|o| o.id != op2.id);
-            if let Some(OpKind::Mint { paid, .. }) = paid_op.and_then(|m| s.ops.iter_mut().find(|o| o.id == m)).map(|o| &mut o.kind) {
+            if let Some(OpKind::Mint { paid, .. }) = paid_op.filter(|_| !by_hand).and_then(|m| s.ops.iter_mut().find(|o| o.id == m)).map(|o| &mut o.kind) {
                 *paid = true;
             }
-            if let OpKind::Melt { invoice, .. } = &op2.kind {
+            if let (false, OpKind::Melt { invoice, .. }) = (by_hand, &op2.kind) {
                 s.paid_invoices.push_back(invoice_hash(invoice));
                 while s.paid_invoices.len() > 500 {
                     s.paid_invoices.pop_front();
@@ -2889,13 +2949,18 @@ impl Wallet {
                 Self::mark_elsewhere(s, &op2.mint);
             }
             Self::add_coins(s, &op2.mint, change)?;
-            Self::history(s, "paid", &op2.mint, &op2.unit, cost, &op2.app);
-            Ok(())
+            if !by_hand {
+                Self::history(s, "paid", &op2.mint, &op2.unit, cost, &op2.app);
+            } else if back > 0 {
+                Self::history(s, "change", &op2.mint, &op2.unit, back, &op2.app);
+            }
+            Ok(by_hand)
         })?;
         let mut v = json!({ "state": "done", "paid": op.amount, "fee": cost.saturating_sub(op.amount), "cost": cost, "preimage": r["payment_preimage"] });
         // Moving sats: the other mint sees its invoice paid and issues the coins. `run` does
         // that once this mint's lock is released, so two opposite moves can't deadlock (W3).
-        if let Some(m) = pays {
+        // A payment finished by hand asked for them then.
+        if let (false, Some(m)) = (by_hand, pays) {
             v[RUN_AFTER] = m.clone().into();
         }
         Ok(v)
@@ -3450,6 +3515,7 @@ impl Wallet {
 
     /// Everything, for the user.
     pub fn overview(&self) -> Value {
+        let now = now_ms();
         self.read(|s| {
             let mints: Vec<Value> = s
                 .mints
@@ -3471,7 +3537,7 @@ impl Wallet {
                         OpKind::Swap { purpose, .. } => (purpose.clone(), None),
                         OpKind::Melt { invoice, .. } => ("pay".to_string(), Some(invoice.clone())),
                     };
-                    json!({ "id": o.id, "kind": kind, "mint": o.mint, "unit": o.unit, "amount": o.amount, "app": o.app, "error": o.error, "request": request, "createdAt": o.created_at, "proven": matches!(&o.kind, OpKind::Melt { proof: Some(_), .. }) })
+                    json!({ "id": o.id, "kind": kind, "mint": o.mint, "unit": o.unit, "amount": o.amount, "app": o.app, "error": o.error, "request": request, "createdAt": o.created_at, "proven": matches!(&o.kind, OpKind::Melt { proof: Some(_), .. }), "byHand": matches!(&o.kind, OpKind::Melt { by_hand: Some(_), .. }), "canFinish": Self::hand_finishable(&o.kind, now) })
                 })
                 .collect();
             json!({ "mints": mints, "grants": s.grants, "operations": ops, "history": s.history.iter().take(100).collect::<Vec<_>>(), "backup": Self::backup_view(s) })
@@ -4240,7 +4306,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_interrupted_save_is_recovered_and_modes_are_tightened() {
+    fn an_interrupted_save_is_dropped_and_modes_are_tightened() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("data");
@@ -4252,20 +4318,22 @@ mod tests {
         w.request_grant("app", "https://cashu.cz", "sat", 10, "day", "x").unwrap();
         drop(w);
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
-        // A newer state written in full but never renamed (a crash at the rename) wins.
+        // A newer state written in full but never renamed (a crash at the rename) was never
+        // reported done, so nothing acted on it: it is dropped (0.2.9 audit, F5).
         let mut st: State = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
         st.grants[0].reason = "newer".into();
         std::fs::write(dir.join("wallet.tmp"), serde_json::to_vec(&st).unwrap()).unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
         let w = open();
-        assert_eq!(w.read(|s| s.grants[0].reason.clone()), "newer");
+        assert_eq!(w.read(|s| s.grants[0].reason.clone()), "x");
         assert!(!dir.join("wallet.tmp").exists());
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         drop(w);
-        // A torn one (it doesn't parse) is ignored.
+        // A torn one is dropped the same way.
         std::fs::write(dir.join("wallet.tmp"), b"{\"version\":1,\"mi").unwrap();
-        assert_eq!(open().read(|s| s.grants[0].reason.clone()), "newer");
+        assert_eq!(open().read(|s| s.grants[0].reason.clone()), "x");
+        assert!(!dir.join("wallet.tmp").exists());
     }
 
     #[test]
@@ -4327,7 +4395,7 @@ mod tests {
             unit: "sat".into(),
             amount: 10,
             outputs: vec![],
-            kind: OpKind::Melt { invoice: "lnbc".into(), quote: "q".into(), reserve: 2, inputs: vec![p("a"), p("b")], pays: None, proof: None },
+            kind: OpKind::Melt { invoice: "lnbc".into(), quote: "q".into(), reserve: 2, inputs: vec![p("a"), p("b")], pays: None, proof: None, proven_at: None, by_hand: None },
             app: USER.into(),
             grant: None,
             created_at: now_ms(),
@@ -4443,7 +4511,7 @@ mod tests {
     #[test]
     fn an_invoice_is_not_paid_twice() {
         let (_d, w) = plain_wallet();
-        let melt = op_of("m", OpKind::Melt { invoice: "lnbc1x".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: None, proof: None });
+        let melt = op_of("m", OpKind::Melt { invoice: "lnbc1x".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: None, proof: None, proven_at: None, by_hand: None });
         w.change(|s| {
             s.ops.push(melt);
             s.paid_invoices.push_back(invoice_hash("lnbc1done"));
@@ -4467,7 +4535,7 @@ mod tests {
         w.change(|s| {
             s.ops.push(target("old"));
             s.ops.push(target("paying"));
-            s.ops.push(op_of("m", OpKind::Melt { invoice: "lnbc2".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: Some("paying".into()), proof: None }));
+            s.ops.push(op_of("m", OpKind::Melt { invoice: "lnbc2".into(), quote: "q".into(), reserve: 1, inputs: vec![], pays: Some("paying".into()), proof: None, proven_at: None, by_hand: None }));
             let mut topup = target("topup");
             if let OpKind::Mint { target, .. } = &mut topup.kind {
                 *target = false;

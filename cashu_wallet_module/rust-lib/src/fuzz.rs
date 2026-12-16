@@ -170,10 +170,6 @@ struct World {
     told_pending: HashSet<String>,
     /// Mint quotes whose invoice a melt the mint proved paid paid (F16): never dropped.
     proven_invoices: HashSet<String>,
-    /// Coins and blank outputs of payments the user finished by hand: given up (change signed
-    /// later, coins the mint let go of), found only by a restore (INVARIANTS §3a), so A1 doesn't
-    /// count them.
-    retired: HashSet<String>,
     /// How hard faults come in this sequence: 1 to 3 times the base rates.
     heat: u64,
 }
@@ -683,7 +679,7 @@ impl Run {
         for m in [M1, M2] {
             mints.insert(m, Mt { kss: vec![keyset(seed, m, 0)], ..Default::default() });
         }
-        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3, told_pending: HashSet::new(), proven_invoices: HashSet::new(), retired: HashSet::new() }));
+        let world = Arc::new(Mutex::new(World { rng: Rng(seed ^ 0xF00D), seed, mints, faults: false, crashed: HashSet::new(), second: false, violations: vec![], n: 0, stats: [0; 4], heat: 1 + seed % 3, told_pending: HashSet::new(), proven_invoices: HashSet::new() }));
         let dir = tempfile::tempdir().unwrap();
         let a = Dev::open(dir.path().join("a.json"), Arc::new(Net { w: world.clone(), who: "a" }));
         let ent = sha2::Sha256::digest(format!("phrase/{seed}").as_bytes());
@@ -945,24 +941,22 @@ impl Run {
                 drop(wd);
                 // The user's way out of a proven payment the mint never calls done.
                 let fin = if finish {
-                    let id = w.read(|s| s.ops.iter().find(|o| matches!(&o.kind, OpKind::Melt { proof: Some(_), .. })).map(|o| o.id.clone()));
+                    let id = w.read(|s| s.ops.iter().find(|o| matches!(&o.kind, OpKind::Melt { proof: Some(_), by_hand: None, .. })).map(|o| o.id.clone()));
                     id.map(|id| {
-                        // Its change and its coins: given up, found only by a restore (§3a).
-                        let outs: Vec<String> = w.read(|s| {
-                            s.ops
-                                .iter()
-                                .find(|o| o.id == id)
-                                .map(|o| {
-                                    let ins: Vec<String> = if let OpKind::Melt { inputs, .. } = &o.kind { inputs.iter().map(|p| p.secret.to_string()).collect() } else { vec![] };
-                                    o.outputs.iter().map(|x| x.secret.clone()).chain(ins).collect()
-                                })
-                                .unwrap_or_default()
-                        });
-                        let r = w.finish_proven(&id).map(|v| v["state"].clone());
-                        if r.is_ok() {
-                            self.world.lock().unwrap().retired.extend(outs);
+                        // The user waited long enough (F4) half the time. The payment stays,
+                        // holding its coins and blank outputs: later change, a restore and the
+                        // gap budget all still see them (0.2.9 audit, F2/F3).
+                        let aged = self.world.lock().unwrap().rng.chance(500);
+                        if aged {
+                            let _ = w.change(|s| {
+                                if let Some(OpKind::Melt { proven_at, .. }) = s.ops.iter_mut().find(|o| o.id == id).map(|o| &mut o.kind) {
+                                    *proven_at = Some(1);
+                                }
+                                Ok(())
+                            });
                         }
-                        format!(", finished {id} by hand: {r:?}")
+                        let r = w.finish_proven(&id).map(|v| v["state"].clone());
+                        format!(", finished {id} by hand (aged {aged}): {r:?}")
                     })
                 } else {
                     None
@@ -1211,7 +1205,9 @@ impl Run {
                     .flat_map(|e| e.proofs.iter().chain(e.held.iter()).map(|p| p.secret.to_string()).chain(e.pending.values().flat_map(|p| p.secrets.clone())).chain(e.gone.iter().flat_map(|g| g.secrets.clone())))
                     .chain(s.ops.iter().flat_map(|o| match &o.kind {
                         // Coins an operation still holds are accounted for (a proven payment whose
-                        // coins the mint let go of waits with them, F16).
+                        // coins the mint let go of waits with them, F16). A payment finished by
+                        // hand also brings in change signed on its blank outputs (0.2.9 audit, F2).
+                        OpKind::Melt { inputs, by_hand: Some(_), .. } => inputs.iter().map(|p| p.secret.to_string()).chain(o.outputs.iter().map(|x| x.secret.clone())).collect(),
                         OpKind::Swap { inputs, .. } | OpKind::Melt { inputs, .. } => inputs.iter().map(|p| p.secret.to_string()).collect(),
                         _ => vec![],
                     }))
@@ -1219,7 +1215,6 @@ impl Run {
             })
         };
         let mut known = known_by(&self.a.w);
-        known.extend(self.world.lock().unwrap().retired.iter().cloned());
         if let Some(b) = &self.b {
             known.extend(known_by(&b.w));
         }
