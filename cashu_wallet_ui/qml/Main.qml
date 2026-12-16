@@ -27,6 +27,7 @@ Item {
 
     // receive
     property string recvMode: "lightning"   // or "token"
+    property string finishAsk: ""         // the proven payment whose "finish as paid" waits for a second click
     property string invoice: ""
     property string invoiceOp: ""
     property string invoiceAmount: ""
@@ -801,13 +802,17 @@ Item {
                     delegate: LogosNotice {
                         Layout.fillWidth: true; severity: LogosNotice.Warning
                         title: root.safe("Waiting: " + modelData.kind + " " + root.amountText(modelData.amount, modelData.unit) + " at " + root.mintName(modelData.mint))
-                        message: (modelData.error ? root.safe(modelData.error) + " · " : "") + (modelData.proven ? "The mint shows proof this invoice was paid but doesn't call the payment done. Its coins stay out of your balance while the wallet keeps checking; if it never finishes, you can finish it as paid without the change. " : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
+                        message: (modelData.error ? root.safe(modelData.error) + " · " : "") + (modelData.byHand ? "Finished as paid by you. The wallet still collects the change if the mint ever gives it. " : modelData.proven ? "The mint shows proof this invoice was paid but doesn't call the payment done. Its coins stay out of your balance while the wallet keeps checking" + (modelData.canFinish ? "; it has waited a while, so you can finish it as paid without the change. " : ". ") : "") + (modelData.kind === "pay" ? "A Lightning payment under way: its coins are held until the mint says paid (change comes back) or failed (they all come back). Checked every two minutes." : "The wallet retries this by itself; nothing is lost while it waits.")
                         actions: [ LogosButton { text: "Check now"; compact: true; enabled: !root.busy()
                                                  onClicked: root.call("retry", [modelData.id], function (v) { root.track(v, "Check", function (r) { r.state === "pending" ? root.notify("Still under way", "The wallet keeps checking.", "wait") : root.notify("Done", "") }, function (e) { root.notify("Still waiting", e, root.later(e) ? "wait" : true) }) }) },
                                    // A payment the mint proved paid but never calls done: the user's
                                    // way out, paid without its change.
-                                   LogosButton { text: "Finish as paid (give up change)"; compact: true; visible: !!modelData.proven; enabled: !root.busy()
-                                                 onClicked: root.call("finish_proven", [modelData.id], function (v) { root.track(v, "Finish as paid", function (r) { root.notify("Finished as paid", "The invoice was paid. Any change the mint still owes can be found later by restoring your recovery phrase.") }, function (e) { root.notify("Couldn't finish it", e, true) }) }) } ]
+                                   // Offered only once it has waited (canFinish), and asked twice.
+                                   LogosButton { text: "Finish as paid (give up change)"; compact: true; visible: !!modelData.canFinish && root.finishAsk !== modelData.id; enabled: !root.busy()
+                                                 onClicked: root.finishAsk = modelData.id },
+                                   LogosButton { text: "Yes, finish as paid without the change"; compact: true; variant: LogosButton.Variant.Primary; visible: !!modelData.canFinish && root.finishAsk === modelData.id; enabled: !root.busy()
+                                                 onClicked: { root.finishAsk = ""; root.call("finish_proven", [modelData.id], function (v) { root.track(v, "Finish as paid", function (r) { root.notify("Finished as paid", "The invoice counts as paid. If the mint ever gives the change, the wallet still takes it in.") }, function (e) { root.notify("Couldn't finish it", e, true) }) }) } },
+                                   LogosButton { text: "Cancel"; compact: true; visible: root.finishAsk === modelData.id; onClicked: root.finishAsk = "" } ]
                     }
                 }
                 LogosText {
