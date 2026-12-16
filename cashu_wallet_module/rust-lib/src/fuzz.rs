@@ -170,8 +170,9 @@ struct World {
     told_pending: HashSet<String>,
     /// Mint quotes whose invoice a melt the mint proved paid paid (F16): never dropped.
     proven_invoices: HashSet<String>,
-    /// Blank outputs of payments the user finished by hand: change signed on them later is found
-    /// only by a restore (INVARIANTS, known limitations), so A1 doesn't count it.
+    /// Coins and blank outputs of payments the user finished by hand: given up (change signed
+    /// later, coins the mint let go of), found only by a restore (INVARIANTS §3a), so A1 doesn't
+    /// count them.
     retired: HashSet<String>,
     /// How hard faults come in this sequence: 1 to 3 times the base rates.
     heat: u64,
@@ -922,10 +923,20 @@ impl Run {
                 let mut hid = 0;
                 for (m, q) in seen {
                     if wd.rng.chance(800) {
-                        if let Some(x) = wd.mints.get_mut(m.as_str()).and_then(|mt| mt.melts.get_mut(&q)) {
-                            if x.preimage.is_some() && !x.hidden {
-                                x.hidden = true;
-                                hid += 1;
+                        // Half the time the mint also lets go of the coins (CDK's F16 case): a
+                        // wallet that forgot the proof would take them back.
+                        let release = wd.rng.chance(500);
+                        if let Some(mt) = wd.mints.get_mut(m.as_str()) {
+                            let ys = match mt.melts.get_mut(&q) {
+                                Some(x) if x.preimage.is_some() && !x.hidden && x.state != "PAID" => {
+                                    x.hidden = true;
+                                    hid += 1;
+                                    if release { x.ys.clone() } else { vec![] }
+                                }
+                                _ => vec![],
+                            };
+                            for y in ys {
+                                mt.pending.remove(&y);
                             }
                         }
                     }
@@ -936,7 +947,17 @@ impl Run {
                 let fin = if finish {
                     let id = w.read(|s| s.ops.iter().find(|o| matches!(&o.kind, OpKind::Melt { proof: Some(_), .. })).map(|o| o.id.clone()));
                     id.map(|id| {
-                        let outs: Vec<String> = w.read(|s| s.ops.iter().find(|o| o.id == id).map(|o| o.outputs.iter().map(|x| x.secret.clone()).collect()).unwrap_or_default());
+                        // Its change and its coins: given up, found only by a restore (§3a).
+                        let outs: Vec<String> = w.read(|s| {
+                            s.ops
+                                .iter()
+                                .find(|o| o.id == id)
+                                .map(|o| {
+                                    let ins: Vec<String> = if let OpKind::Melt { inputs, .. } = &o.kind { inputs.iter().map(|p| p.secret.to_string()).collect() } else { vec![] };
+                                    o.outputs.iter().map(|x| x.secret.clone()).chain(ins).collect()
+                                })
+                                .unwrap_or_default()
+                        });
                         let r = w.finish_proven(&id).map(|v| v["state"].clone());
                         if r.is_ok() {
                             self.world.lock().unwrap().retired.extend(outs);

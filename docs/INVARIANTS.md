@@ -233,7 +233,9 @@ expiry uses the clock).
   not reused, and not checked later as "lost" (change the mint signs on them later would read
   as another device's outputs). Change signed on them later is not taken by the wallet; a
   restore from the phrase finds it. These few counters (at most one per bit of the leftover)
-  are not counted in the gap budget.
+  are not counted in the gap budget. Likewise the payment's coins: if the mint let go of them
+  (its books are wrong), the wallet doesn't take them back, but a later restore from the
+  phrase finds them as unspent and takes them in.
 - **Forcing out a mint with an invoice without an expiry** (an on-chain address, an offer)
   drops it a day after it was asked for, if the mint says nothing was paid. Anything paid to
   it afterwards is lost; the removal says so.
