@@ -71,8 +71,9 @@ cashu-melt = { schema: "cashu.melt.v1", invoice: tstr, ? mint: tstr, ? unit: tst
     rule: `failed` means no melt was sent and none will be.
 - **Disclosure:**
   - the mint learns the invoice: payee node, amount, payment hash and timing (`amount`, `payee`,
-    `timing` to `mint`);
-  - Lightning routing nodes see the amount and the hash (`amount`, `transaction` to `lightning`);
+    `timing` to `service`, named as the mint);
+  - Lightning routing nodes see the amount and the hash (`amount`, `transaction` to `service`,
+    named as the Lightning network);
   - the payee learns that the invoice was paid by the mint's node, not by whom;
   - the wallet's network address goes to the mint unless the mint is reached through Tor, which is
     then the infrastructure row's name.
@@ -94,7 +95,7 @@ cashu-send = { schema: "cashu.send.v1", ? mint: tstr, unit: tstr, amount: tstr, 
   - If a swap was sent and its answer lost: `indeterminate`. The wallet recovers its own outputs
     (NUT-09) and keeps the coins.
 - **Disclosure:**
-  - when a swap is needed: `amount` and `timing` to `mint`;
+  - when a swap is needed: `amount` and `timing` to `service` (the mint);
   - with no swap (coins of the exact amount are at hand), no observer outside the request;
   - whoever later holds the token learns the mint, the amount and the coins' keysets.
 
@@ -113,7 +114,7 @@ cashu-receive = { schema: "cashu.receive.v1", token: tstr }
 - **Receipt** adds `amount` (after fees) and `fee`.
   - `failed` if the token was already spent.
   - Same `indeterminate` rule as above.
-- **Disclosure:** `amount` and `timing` to `mint`, at redemption.
+- **Disclosure:** `amount` and `timing` to `service` (the mint), at redemption.
 - **Note:** the token travels in the request parameters, so the host routing sees a bearer secret.
   The envelope has no notion of a secret parameter (see question 3).
 
@@ -129,7 +130,7 @@ cashu-invoice = { schema: "cashu.invoice.v1", ? mint: tstr, unit: tstr, amount: 
 - **Receipt** adds `invoice`, `expiry` and `state: "accepted"` with a `job`. The wallet mints the
   coins once the invoice is paid, without asking again.
 - **Disclosure:**
-  - `amount` and `timing` to `mint`;
+  - `amount` and `timing` to `service` (the mint);
   - whoever pays learns the mint's Lightning node (`counterparty`).
 
 ## Standing allowances (outside the envelope)
@@ -144,25 +145,20 @@ host's grants work (logos-basecamp #598, #667), not to this profile.
 Feedback for logos-lips#601, from writing this profile:
 
 1. **It fits.** The effect, `expect`, `exact`, the receipt states and the failure rule map onto
-   Cashu without strain. The wallet's existing rule, "every mint call is written down before it is
-   sent", is what lets it meet the failure rule. `expect.materialization` (the payment hash) is
-   exactly the check a paying app needs.
-2. **Observers.** Every Cashu action has the mint as an observer, and Lightning payments have
-   routing nodes. `service` with a name works, but `mint` and `lightning` as listed observers
-   would let profiles of different e-cash and Lightning wallets compare. Profile rule 7 asks for
-   exactly this kind of extension.
-3. **Secret parameters.** `cashu.tokens.receive` carries a bearer secret in its parameters, and
+   Cashu without strain. The mint and Lightning routing are `service` observers named in the row.
+   The wallet's existing rule, "every mint call is written down before it is sent", is what lets it
+   meet the failure rule. `expect.materialization` (the payment hash) is exactly the check a paying
+   app needs.
+2. **Secret parameters.** `cashu.tokens.receive` carries a bearer secret in its parameters, and
    `cashu.tokens.send` returns one in its receipt. The envelope should say how such values are
-   marked, so that hosts and providers never log them and never include them in `refs` or receipts
-   shown to anyone else. A group can share an effect's digest safely, but a group that passes the effect around to
-   agree on it passes the token, and with it the value.
-4. **Standing approvals are the common case for machine payments.** A connector paying per API
-   call can't raise an intent each time: under 0.4.2 a module's request opens only after the
-   person's click. The spec rightly leaves standing approvals out, but it should point at where
-   they are specified, or a provider will keep inventing its own (as `request_grant` does). The
+   marked, so that hosts and providers never log them and never include them in `refs` or in
+   anything shown to anyone else. A group can share an effect's digest safely, but a group that
+   passes the effect around to agree on it passes the token, and with it the value.
+3. **Standing approvals are the common case for machine payments.** A connector paying per API
+   call can't raise an intent each time: under Basecamp 0.4.2 a module's request opens only after
+   the person's click. The spec rightly leaves standing approvals out, but it should point at where
+   they are specified, or each provider will keep inventing its own (as `request_grant` does). The
    host-grants direction in logos-basecamp #598 / #667 is one candidate.
-5. **Not a chain family.** E-cash is a provider class, like storage. The `cashu.*` first segment
-   fits the profile naming rule, but the Appendix B table should list it.
 
 ## Open questions
 
@@ -170,4 +166,4 @@ Feedback for logos-lips#601, from writing this profile:
    key from NUT-06 info)? A mint can move.
 2. **Locked tokens.** NUT-11 (P2PK) would let `cashu.tokens.send` lock a token to a counterparty's
    key, so that holding it doesn't mean owning it. The wallet doesn't support it yet.
-3. **Secret parameters.** See the feedback above.
+3. **Secret parameters.** See feedback 2 above.
