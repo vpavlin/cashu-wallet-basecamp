@@ -266,6 +266,28 @@ pub struct HistoryItem {
     pub app: String,
 }
 
+/// See `State::reserved`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reserved {
+    /// Per seed fingerprint, per keyset: counters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub counters: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>>,
+    /// Secrets of coins a proven payment paid with.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub secrets: BTreeSet<String>,
+}
+
+impl Reserved {
+    pub fn is_empty(&self) -> bool {
+        self.counters.is_empty() && self.secrets.is_empty()
+    }
+
+    fn of(&self, fp: &str, k: &str) -> Option<&BTreeSet<u32>> {
+        self.counters.get(fp).and_then(|m| m.get(k))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
@@ -316,6 +338,13 @@ pub struct State {
     /// replaced, so a keyset colliding with one known before is still refused (K7; 0.2.7 audit).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub derivations: BTreeMap<String, String>,
+    /// What payments finished by hand still hold when their mint is removed (0.2.10 audit):
+    /// their blank outputs' counters and the coins they paid with. Append-only, kept across
+    /// removing and adding the mint again, so a restore never frees those counters (the mint may
+    /// still sign the payment's change on them) nor credits those coins (the payment is proven:
+    /// F16). A counter leaves once a restore sees the mint signed it.
+    #[serde(default, skip_serializing_if = "Reserved::is_empty")]
+    pub reserved: Reserved,
     /// Keysets being looked up right now: no outputs are made from them meanwhile.
     #[serde(skip)]
     pub scanning: BTreeSet<String>,
@@ -1129,6 +1158,20 @@ impl Wallet {
             for k in &ks {
                 s.lost.remove(k);
             }
+            // A payment finished by hand is forgotten with its mint; what it holds isn't
+            // (0.2.10 audit): its counters and the coins it paid with stay reserved.
+            let mut res = std::mem::take(&mut s.reserved);
+            for o in s.ops.iter().filter(|o| o.mint == url) {
+                if let OpKind::Melt { by_hand: Some(_), inputs, .. } = &o.kind {
+                    res.secrets.extend(inputs.iter().map(|p| p.secret.to_string()));
+                    for x in o.outputs.iter().filter(|x| x.det) {
+                        if let (Some(c), Some(f)) = (x.counter, x.seed.as_ref()) {
+                            res.counters.entry(f.clone()).or_default().entry(x.keyset.clone()).or_default().insert(c);
+                        }
+                    }
+                }
+            }
+            s.reserved = res;
             s.ops.retain(|o| o.mint != url);
             Ok(())
         })?;
@@ -1241,7 +1284,13 @@ impl Wallet {
         // Every lost counter counts: they sit below signed coins as much as the others do
         // (round 6, #3). A mint that can't be asked about them is answered "busy" with why, and
         // the user can skip ahead there (`skip_ahead`).
-        held + s.spare.get(k).map_or(0, |x| x.len()) + s.lost.get(k).map_or(0, |x| x.len())
+        // Reserved counters (a removed mint's hand-finished payments) count while the keyset's
+        // mint is in the wallet again: that is when they sit below new coins there.
+        let reserved = match (&fp, Self::mint_of_keyset(s, k)) {
+            (Some(f), Some(_)) => s.reserved.of(f, k).map_or(0, |x| x.len()),
+            _ => 0,
+        };
+        held + reserved + s.spare.get(k).map_or(0, |x| x.len()) + s.lost.get(k).map_or(0, |x| x.len())
     }
 
     /// A mint where new outputs wait for a phrase lookup, or for the mint to answer about
@@ -1308,7 +1357,10 @@ impl Wallet {
             return Err(BUSY_COUNTERS.into());
         }
         let mut counters: Vec<u32> = Vec::with_capacity(n);
+        // Never a reserved counter (0.2.10 audit), from the pool or past the counter.
+        let reserved: BTreeSet<u32> = s.reserved.of(&fp, &k).cloned().unwrap_or_default();
         if let Some(sp) = s.spare.get_mut(&k) {
+            sp.retain(|c| !reserved.contains(c));
             while counters.len() < n {
                 let Some(low) = sp.pop_first() else { break };
                 counters.push(low);
@@ -1318,6 +1370,11 @@ impl Wallet {
             }
         }
         let c = s.counters.entry(k.clone()).or_insert(0);
+        if let Some(&top) = reserved.iter().next_back() {
+            if *c <= top {
+                *c = top + 1;
+            }
+        }
         let start = *c;
         let more = u32::try_from(n - counters.len()).map_err(|_| "too many outputs")?;
         *c = c.checked_add(more).ok_or("the keyset's counter ran out")?;
@@ -1409,7 +1466,9 @@ impl Wallet {
     /// The counters of `k` that unfinished operations' outputs of the seed `fp` hold, in order.
     fn held_counters(s: &State, k: &str, fp: &str) -> Vec<u32> {
         let mut v: Vec<u32> = s.ops.iter().flat_map(|o| &o.outputs).filter(|o| o.keyset == k && o.det && o.seed.as_deref() == Some(fp)).filter_map(|o| o.counter).collect();
+        v.extend(s.reserved.of(fp, k).into_iter().flatten().copied());
         v.sort_unstable();
+        v.dedup();
         v
     }
 
@@ -1553,6 +1612,7 @@ impl Wallet {
                 have.extend(inputs.iter().map(|p| p.secret.to_string()));
             }
         }
+        have.extend(s.reserved.secrets.iter().cloned());
         have
     }
 
@@ -4021,6 +4081,14 @@ impl Wallet {
                 let next = kp.signed_to.max(floor);
                 let lim = next.min(kp.from);
                 let low = start.get(k).copied().unwrap_or(0).min(lim);
+                // A reserved counter the mint signed is used up: no longer at risk of reuse.
+                if let (Some(sig), Some(r)) = (signed_at.get(k), s.reserved.counters.get_mut(&fp).and_then(|m| m.get_mut(k))) {
+                    r.retain(|n| !sig.contains(n));
+                }
+                if let Some(m) = s.reserved.counters.get_mut(&fp) {
+                    m.retain(|_, v| !v.is_empty());
+                }
+                s.reserved.counters.retain(|_, m| !m.is_empty());
                 let held: BTreeSet<u32> = Self::held_counters(s, k, &fp).into_iter().collect();
                 // An unfinished operation's output that doesn't say its counter (older versions)
                 // could be any of them: nothing is freed then (round 5, low).

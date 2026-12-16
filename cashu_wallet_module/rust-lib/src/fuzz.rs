@@ -956,7 +956,20 @@ impl Run {
                             });
                         }
                         let r = w.finish_proven(&id).map(|v| v["state"].clone());
-                        format!(", finished {id} by hand (aged {aged}): {r:?}")
+                        // Sometimes the mint goes right after, comes back and the phrase is
+                        // restored there (0.2.10 audit): what the payment held stays reserved.
+                        let again = if r.is_ok() && self.rng.chance(300) {
+                            let mint = w.read(|s| s.ops.iter().find(|o| o.id == id).map(|o| o.mint.clone()));
+                            mint.map(|m| {
+                                let rm = w.remove_mint(&m, false).map(|_| ());
+                                let add = w.add_mint(&m, Route::Tor).map(|_| ());
+                                let rs = w.restore_from_phrase(&self.words, &[m.clone()], true).map(|_| ());
+                                format!(", removed {m}: {rm:?}, added: {add:?}, restored: {rs:?}")
+                            })
+                        } else {
+                            None
+                        };
+                        format!(", finished {id} by hand (aged {aged}): {r:?}{}", again.unwrap_or_default())
                     })
                 } else {
                     None
@@ -1211,6 +1224,8 @@ impl Run {
                         OpKind::Swap { inputs, .. } | OpKind::Melt { inputs, .. } => inputs.iter().map(|p| p.secret.to_string()).collect(),
                         _ => vec![],
                     }))
+                    // Coins a removed mint's hand-finished payments paid with (0.2.10 audit).
+                    .chain(s.reserved.secrets.iter().cloned())
                     .collect()
             })
         };

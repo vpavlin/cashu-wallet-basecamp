@@ -2689,3 +2689,37 @@ fn a_leftover_temp_file_is_never_adopted() {
     assert_eq!(bal(&w), 64, "an unreported change came back from a temp file");
     assert!(!file.with_extension("tmp").exists());
 }
+
+/// 0.2.10 audit (MEDIUM): removing a mint while a payment there is finished by hand, adding it
+/// again and restoring the phrase neither frees that payment's blank counters nor credits the
+/// coins it paid with (the mint let them go, but the payment is proven: F16).
+#[test]
+fn a_hand_finished_payment_stays_reserved_across_removing_its_mint() {
+    let d = tempfile::tempdir().unwrap();
+    let m = Mock::new();
+    let w = wallet(&d, "w.json", &m);
+    mint(&w, &m, 64);
+    let op = proven_payment(&w, &m, "lnbcrt100n1handremove");
+    let blanks = blank_counters(&w, &op);
+    assert!(!blanks.is_empty());
+    let inputs: BTreeSet<String> = w.read(|s| match s.ops.iter().find(|o| o.id == op).map(|o| &o.kind) {
+        Some(OpKind::Melt { inputs, .. }) => inputs.iter().map(|p| p.secret.to_string()).collect(),
+        _ => BTreeSet::new(),
+    });
+    assert!(!inputs.is_empty());
+    assert_eq!(w.finish_proven(&op).unwrap()["state"], "done");
+    let after_finish = bal(&w);
+    w.remove_mint(URL, true).unwrap();
+    w.add_mint(URL, Route::Tor).unwrap();
+    w.restore_from_phrase(&words(&w), &[URL.into()], true).unwrap();
+    let k = m.id.to_string();
+    let spare: BTreeSet<u32> = w.read(|s| s.spare.get(&k).cloned().unwrap_or_default());
+    assert!(spare.is_disjoint(&blanks), "a restore after removing the mint freed a hand-finished payment's counters: {spare:?} vs {blanks:?}");
+    let coins: BTreeSet<String> = w.read(|s| s.mints.get(URL).map(|e| e.proofs.iter().map(|p| p.secret.to_string()).collect()).unwrap_or_default());
+    assert!(coins.is_disjoint(&inputs), "a restore credited the coins a proven payment paid with");
+    assert!(bal(&w) <= after_finish, "balance grew from {after_finish} to {}", bal(&w));
+    let before = counter(&w, &m);
+    mint(&w, &m, 1);
+    let used: BTreeSet<u32> = (before..counter(&w, &m)).collect();
+    assert!(used.is_disjoint(&blanks), "a new output reused a hand-finished payment's counter");
+}
