@@ -4,7 +4,7 @@
   inputs = {
     # logos-module-builder 0.4.0 (Basecamp 0.4)
     logos-module-builder.url = "github:logos-co/logos-module-builder/c1572d8fab858151e2547c752a856dc96215c290";
-    cashu_wallet_module.url = "github:vpavlin/cashu-wallet-basecamp/cefdbbea42b1c0e1337352ba3e019334ca4b50c6?dir=cashu_wallet_module";
+    cashu_wallet_module.url = "github:vpavlin/cashu-wallet-basecamp/5d5b21968302fbc14d44bc051e57041c81905216?dir=cashu_wallet_module";
   };
 
   outputs = inputs@{ logos-module-builder, ... }:
